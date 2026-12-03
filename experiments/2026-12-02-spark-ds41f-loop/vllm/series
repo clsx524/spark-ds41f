@@ -1,0 +1,3 @@
+include ../../2026-10-26-spark-ds41f-candidate/candidate-74/vllm/series
+../../../patches/vllm/0045-dsv41-loop-plugin.patch
+../../../patches/vllm/0046-dsv41-loop-model-seam.patch
