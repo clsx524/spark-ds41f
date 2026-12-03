@@ -265,9 +265,9 @@ COPY --from=vllm-native-builder \
   /opt/spark-ds41f/candidate/vllm/vllm/_moe_C_stable_libtorch.abi3.so
 # dsv41-loop: recurrent-depth plugin (patches/vllm/0045) and its R5-A@300
 # adapter. The adapter is inert unless the deployment sets DSV41_LOOP_DIR.
-COPY --from=vllm-source /workspace/vllm/vllm_loop /opt/spark-ds41f/candidate/vllm_loop
+# The first vllm-source COPY already placed vllm_loop inside candidate/vllm/.
 RUN python3 -m pip install --no-cache-dir --no-build-isolation --no-deps \
-      /opt/spark-ds41f/candidate/vllm_loop
+      /opt/spark-ds41f/candidate/vllm/vllm_loop
 RUN mkdir -p /opt/dsv41-loop && \
     curl -fsSL https://github.com/jasontitus/dsv41-loop-eval/releases/download/v0.2.0-r5a300/dsv41-loop-adapter-r5a-000300.tar.gz \
       | tar -xz -C /opt/dsv41-loop
