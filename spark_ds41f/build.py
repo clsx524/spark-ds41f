@@ -15,7 +15,6 @@ import random
 import re
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -324,9 +323,6 @@ LISTED_BUILD_PROJECTS = (*LEGACY_BUILD_PROJECTS, *OPTIONAL_BUILD_PROJECTS, *INDE
 # patch heads byte for byte.
 PATCH_COMMITTER = ("Christopher Owen", "3221756+christopherowen@users.noreply.github.com")
 GIB = 1024**3
-BUILD_MIN_AVAILABLE_GIB = 64
-BUILD_RESERVE_GIB = 24
-BUILD_MEMORY_PER_JOB_GIB = 8
 BUILD_NVCC_THREADS = 2
 BUILD_CPU_RESERVE = 4
 BUILD_MAX_JOBS = 10
@@ -1445,72 +1441,12 @@ def command_build_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def available_memory_gib() -> float:
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024 / GIB
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"cannot read host MemAvailable: {error}") from error
-    raise SystemExit("cannot read host MemAvailable")
-
-
-def compile_jobs(available_gib: float, max_jobs: int | None = None) -> int:
+def compile_jobs(max_jobs: int | None = None) -> int:
     if max_jobs is not None and (type(max_jobs) is not int or max_jobs < 1):
         raise SystemExit("--max-compile-jobs must be a positive integer")
-    if available_gib < BUILD_MIN_AVAILABLE_GIB:
-        raise SystemExit(
-            f"the build needs {BUILD_MIN_AVAILABLE_GIB} GiB MemAvailable to start; "
-            f"found {available_gib:.1f} GiB"
-        )
     cpu_jobs = max(1, (len(os.sched_getaffinity(0)) - BUILD_CPU_RESERVE) // BUILD_NVCC_THREADS)
-    memory_jobs = int((available_gib - BUILD_RESERVE_GIB) // BUILD_MEMORY_PER_JOB_GIB)
-    limits = (BUILD_MAX_JOBS, cpu_jobs, memory_jobs)
+    limits = (BUILD_MAX_JOBS, cpu_jobs)
     return min(*limits, max_jobs) if max_jobs is not None else min(limits)
-
-
-def cancel_process_group(process: subprocess.Popen) -> None:
-    for signal_number, seconds in ((signal.SIGINT, 30), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-        if process.poll() is not None:
-            return
-        try:
-            os.killpg(process.pid, signal_number)
-        except ProcessLookupError:
-            return
-        try:
-            process.wait(timeout=seconds)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-
-
-def run_memory_guarded(command: list[str], reserve_gib: float) -> float:
-    """Run a command, cancelling it if MemAvailable falls below the reserve."""
-    minimum = available_memory_gib()
-    process = subprocess.Popen(command, start_new_session=True)
-    try:
-        while True:
-            try:
-                result = process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                available = available_memory_gib()
-                minimum = min(minimum, available)
-                if available < reserve_gib:
-                    cancel_process_group(process)
-                    raise SystemExit(
-                        f"canceled: MemAvailable fell to {available:.1f} GiB, "
-                        f"below the {reserve_gib} GiB reserve"
-                    )
-                continue
-            if result:
-                raise SystemExit(f"{command[0]} {command[1]} failed with exit status {result}")
-            return minimum
-    except KeyboardInterrupt:
-        cancel_process_group(process)
-        raise SystemExit("canceled") from None
-    except BaseException:
-        cancel_process_group(process)
-        raise
 
 
 # Serving containers. A profile names its own (container.name): spark-ds41f from the release
@@ -1532,14 +1468,6 @@ def serving_filters(cluster: dict) -> list[str]:
     return [part for pattern in patterns for part in ("--filter", f"name={pattern}")]
 
 
-def require_idle_build_host(cluster: dict) -> None:
-    running = subprocess.run(
-        ["docker", "ps", "--format", "{{.Names}}"], check=True, text=True, stdout=subprocess.PIPE
-    ).stdout.split()
-    if any(serving_container(name, cluster) for name in running):
-        raise SystemExit("a DS4.1 service is running on this host; stop it before building")
-
-
 def image_labels(tag: str) -> dict | None:
     result = subprocess.run(
         ["docker", "image", "inspect", tag], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
@@ -1550,15 +1478,9 @@ def image_labels(tag: str) -> dict | None:
     return {"id": inspection["Id"], "labels": inspection["Config"].get("Labels") or {}}
 
 
-def smoke_image(cluster: dict, tag: str, script: str = SMOKE_SCRIPT, max_cpus: int | None = None) -> None:
+def smoke_image(tag: str, script: str = SMOKE_SCRIPT, max_cpus: int | None = None) -> None:
     if max_cpus is not None and (type(max_cpus) is not int or max_cpus < 1):
         raise SystemExit("smoke CPU limit must be a positive integer")
-    require_idle_build_host(cluster)
-    available = available_memory_gib()
-    if available < SMOKE_MEMORY_GIB + 8:
-        raise SystemExit(
-            f"the GPU import smoke needs {SMOKE_MEMORY_GIB + 8} GiB MemAvailable; found {available:.1f} GiB"
-        )
     command = ["docker", "run", "--rm", "-i", "--gpus", "all", "--ulimit=core=0",
                f"--memory={SMOKE_MEMORY_GIB}g", f"--memory-swap={SMOKE_MEMORY_GIB}g"]
     if max_cpus is not None:
@@ -1650,16 +1572,14 @@ def command_build_image(args: argparse.Namespace) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit("another image build is running on this host") from None
-    available = available_memory_gib()
-    jobs = compile_jobs(available, max_jobs)
+    jobs = compile_jobs(max_jobs)
     print(
         f"building {tag} from {directory.relative_to(ROOT)}: {jobs} compile jobs x "
-        f"{BUILD_NVCC_THREADS} NVCC threads, {available:.1f} GiB available, "
-        f"cancel below {BUILD_RESERVE_GIB} GiB",
+        f"{BUILD_NVCC_THREADS} NVCC threads",
         flush=True,
     )
     started = time.monotonic()
-    minimum = run_memory_guarded(command(jobs), BUILD_RESERVE_GIB)
+    checked(command(jobs))
     elapsed = time.monotonic() - started
     image = image_labels(tag)
     if image is None:
@@ -1674,7 +1594,7 @@ def command_build_image(args: argparse.Namespace) -> int:
     torch_label = source_labels.get(image["labels"], "torch.version")
     if torch_label != inputs.get("torch", {}).get("version"):
         raise SystemExit(f"{tag}: label {source_labels.PREFIX}torch.version is {torch_label!r}")
-    print(f"built {tag} {image['id']} in {elapsed:.0f}s; lowest MemAvailable {minimum:.1f} GiB", flush=True)
+    print(f"built {tag} {image['id']} in {elapsed:.0f}s", flush=True)
     receipts = directory / "images"
     receipts.mkdir(exist_ok=True)
     receipt = {
@@ -1686,7 +1606,7 @@ def command_build_image(args: argparse.Namespace) -> int:
         "nccl_compile_jobs": min(BUILD_NCCL_JOBS, jobs) if max_jobs is not None else BUILD_NCCL_JOBS,
         "smoke_cpu_limit": None,
         "elapsed_seconds": round(elapsed),
-        "min_available_gib": round(minimum, 1),
+        "min_available_gib": None,
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     (receipts / f"{image['id'].removeprefix('sha256:')[:16]}.json").write_text(
@@ -1697,7 +1617,7 @@ def command_build_image(args: argparse.Namespace) -> int:
 
 def command_build_smoke(args: argparse.Namespace) -> int:
     cluster, _, upstreams = configuration(args)
-    smoke_image(cluster, args.image or cluster["container"]["image"], smoke_script(upstreams))
+    smoke_image(args.image or cluster["container"]["image"], smoke_script(upstreams))
     return 0
 
 
