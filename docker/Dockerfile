@@ -268,9 +268,13 @@ COPY --from=vllm-native-builder \
 # The first vllm-source COPY already placed vllm_loop inside candidate/vllm/.
 RUN python3 -m pip install --no-cache-dir --no-build-isolation --no-deps \
       /opt/spark-ds41f/candidate/vllm/vllm_loop
-RUN mkdir -p /opt/dsv41-loop && \
-    curl -fsSL https://github.com/jasontitus/dsv41-loop-eval/releases/download/v0.2.0-r5a300/dsv41-loop-adapter-r5a-000300.tar.gz \
-      | tar -xz -C /opt/dsv41-loop
+RUN set -eu; \
+    archive=$(mktemp); \
+    curl -fsSL https://github.com/jasontitus/dsv41-loop-eval/releases/download/v0.2.0-r5a300/dsv41-loop-adapter-r5a-000300.tar.gz -o "$archive"; \
+    printf '%s  %s\n' fee1fed0988a1420580e1843502cda97c3aafb900ecdf8b112c63f6b73c0c40c "$archive" | sha256sum -c -; \
+    mkdir -p /opt/dsv41-loop; \
+    tar -xzf "$archive" -C /opt/dsv41-loop adapters/r5a-000300; \
+    rm "$archive"
 COPY --from=cutlass-dsl-wheels . /tmp/cutlass-dsl-wheels/
 COPY --from=nccl-builder /opt/nccl/ /opt/spark-ds41f/nccl/
 RUN set -eux; \

@@ -166,9 +166,9 @@
       "tilelang-visit-aware-l2-prefetch",
       "tilelang-asymmetric-loop"
     ],
-    "patch_head": "7210cdd6cfe6ee4bc02cb9ca2087bf54fdd130fa",
-    "expected_tree": "baf3a1fd71b1c36c684271649e083243a60bc1b3",
-    "patchset_sha256": "f2ab98ae7c55ab6145f9a0d1a1dbac445af173bc2d6c3ebab1563b788217db53",
+    "patch_head": "8e85024dacd43ff5dfe4e7f39af5f123bb0d5ce9",
+    "expected_tree": "1f96ad184a066ae3d71e2411a900d84fc743d9eb",
+    "patchset_sha256": "f49c1ab7e3e01f7a1ac7a57695b9e622ae525e3eba2edf2097daa76707a5e3a8",
     "patch_count": 747
   },
   "nccl": {

@@ -4,10 +4,10 @@ Date: Wed, 2 Dec 2026 19:00:00 +0000
 Subject: [PATCH] Capture recurrent decode and verify DSpark drafts
 
 diff --git a/vllm/models/deepseek_v4_1/nvidia/model.py b/vllm/models/deepseek_v4_1/nvidia/model.py
-index 6495166..cd1f891 100644
+index 97ff3a0..c169a5e 100644
 --- a/vllm/models/deepseek_v4_1/nvidia/model.py
 +++ b/vllm/models/deepseek_v4_1/nvidia/model.py
-@@ -764,6 +764,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -770,6 +770,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
          )
  
      def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
@@ -16,7 +16,7 @@ index 6495166..cd1f891 100644
          super()._set_aux_hidden_state_layers(layers)
          if self._graph_outputs is not None:
              hidden = self._graph_outputs[0]
-@@ -971,8 +973,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -977,8 +979,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
          ced_indices: torch.Tensor | None = None,
      ) -> torch.Tensor | IntermediateTensors:
          loop = self._loop
@@ -28,10 +28,10 @@ index 6495166..cd1f891 100644
          # With CED the encoder layers (before ced_decoder_start) still run on
          # every row; the boundary gathers global KV latents and compact carries.
 diff --git a/vllm_loop/dsv41_loop/native.py b/vllm_loop/dsv41_loop/native.py
-index 84a6a29..4179ac2 100644
+index 8de9843..aff670e 100644
 --- a/vllm_loop/dsv41_loop/native.py
 +++ b/vllm_loop/dsv41_loop/native.py
-@@ -89,19 +89,37 @@ class NativeLoop:
+@@ -90,16 +90,34 @@ class NativeLoop:
      def __init__(self, cfg, bundle):
          self.cfg = cfg
          self.bundle = bundle
@@ -44,13 +44,10 @@ index 84a6a29..4179ac2 100644
 +            raise ValueError("dsv41_loop requires draft hidden states from within the coda")
  
      @classmethod
-     def configure(cls, model, config):
+     def configure(cls, model, config, cfg: LoopRuntimeConfig):
 +        from vllm.config.compilation import CompilationMode, CUDAGraphMode
 +
-         cfg = LoopRuntimeConfig.from_env()
          bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
-         if cfg.depth == 1 and not bundle.control:
-             return None
 -        if not config.model_config.enforce_eager:
 -            raise ValueError("dsv41_loop requires --enforce-eager")
 +        compilation = config.compilation_config
@@ -73,7 +70,7 @@ index 84a6a29..4179ac2 100644
          if not model.start_layer < bundle.core_start < bundle.core_end < model.end_layer:
              raise ValueError("dsv41_loop needs prelude, core and coda in the same model")
          if (bundle.hidden_size, bundle.hc_mult) != (model.config.hidden_size, model.hc_mult):
-@@ -152,7 +170,6 @@ class NativeLoop:
+@@ -150,7 +168,6 @@ class NativeLoop:
                  self.loras[idx] = shard_stem(
                      raw, layer.attn, shared_width, rank, world, bundle.lora_scale, device
                  )
@@ -82,7 +79,7 @@ index 84a6a29..4179ac2 100644
          # Release the CPU checkpoint once all rank-local weights are on device.
          self.bundle = None
 diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
-index 29d90dc..26af682 100644
+index 903f376..68deafb 100644
 --- a/vllm_loop/dsv41_loop/plugin.py
 +++ b/vllm_loop/dsv41_loop/plugin.py
 @@ -3,8 +3,8 @@

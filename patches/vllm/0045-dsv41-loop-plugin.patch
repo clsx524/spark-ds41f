@@ -1,18 +1,18 @@
-From 537f2ffc950a0d5cae64ae13ac76edf5a1e50d80 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dsv41-loop <dsv41-loop@localhost>
 Date: Wed, 2 Dec 2026 00:20:06 -0800
 Subject: [PATCH] vllm: add dsv41-loop recurrent-depth plugin
 
 ---
- vllm_loop/DESIGN.md                        |  73 ++
+ vllm_loop/DESIGN.md                        |  73 +++
  vllm_loop/README.md                        |  50 ++
  vllm_loop/dsv41_loop/__init__.py           |  25 +
- vllm_loop/dsv41_loop/math_ops.py           | 555 ++++++++++++
- vllm_loop/dsv41_loop/plugin.py             | 957 +++++++++++++++++++++
+ vllm_loop/dsv41_loop/math_ops.py           | 587 ++++++++++++++++++
+ vllm_loop/dsv41_loop/plugin.py             | 957 +++++++++++++++++++++++++++++
  vllm_loop/pyproject.toml                   |  15 +
- vllm_loop/scripts/run_vllm_fullres_eval.sh | 313 +++++++
- vllm_loop/tests/test_dsv41_loop_parity.py  | 662 ++++++++++++++
- 8 files changed, 2650 insertions(+)
+ vllm_loop/scripts/run_vllm_fullres_eval.sh | 313 ++++++++++
+ vllm_loop/tests/test_dsv41_loop_parity.py  | 662 ++++++++++++++++++++
+ 8 files changed, 2682 insertions(+)
  create mode 100644 vllm_loop/DESIGN.md
  create mode 100644 vllm_loop/README.md
  create mode 100644 vllm_loop/dsv41_loop/__init__.py
@@ -190,10 +190,10 @@ index 0000000..21e8902
 +]
 diff --git a/vllm_loop/dsv41_loop/math_ops.py b/vllm_loop/dsv41_loop/math_ops.py
 new file mode 100644
-index 0000000..398ec37
+index 0000000..73f375d
 --- /dev/null
 +++ b/vllm_loop/dsv41_loop/math_ops.py
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,587 @@
 +"""Bit-exact PyTorch math and weight loading for DeepSeek-V4.1 stem loop adapters.
 +
 +Matches `exl3_mlx/loop.py` (`entry_apply`, `loop_cd`, `anchor_only_loop`, `LoopSpec`)
@@ -554,13 +554,22 @@ index 0000000..398ec37
 +}
 +
 +
-+def _extract_layer_lora_from_sushi_adapter(adapter_dir: Path) -> dict[int, LayerLoRA]:
++def _extract_layer_lora_from_sushi_adapter(
++    adapter_dir: Path, declared: dict[str, Any] | None
++) -> dict[int, LayerLoRA]:
 +    """Load `stqtrain.export_adapter` safetensors (`blocks.{L}.*`) and strictly validate targets."""
 +    cfg = json.loads((adapter_dir / "adapter_config.json").read_text())
-+    tensors = load_safetensors(str(adapter_dir / "adapter.safetensors"))
 +    layer_ids = [int(x) for x in cfg["adapter_layers"]]
 +    n_groups = int(cfg.get("wo_a_groups", 8))
 +    expected_targets = list(cfg.get("targets", ["wq_a", "wo_b"]))
++    if declared is not None and (
++        sorted(layer_ids) != sorted(declared["layers"])
++        or set(expected_targets) != set(declared["targets"])
++    ):
++        raise ValueError(
++            f"{adapter_dir}: adapter layers or targets do not match loop.json"
++        )
++    tensors = load_safetensors(str(adapter_dir / "adapter.safetensors"))
 +
 +    out: dict[int, LayerLoRA] = {}
 +    for layer_id in layer_ids:
@@ -641,24 +650,44 @@ index 0000000..398ec37
 +    return out
 +
 +
++def _read_loop_manifest(path: str | Path) -> tuple[Path, dict[str, Any]]:
++    root = Path(path)
++    for manifest in (
++        root / "loop_config.json",
++        root / "loop/loop_config.json",
++        root / "loop.json",
++    ):
++        if manifest.is_file():
++            return manifest, json.loads(manifest.read_text())
++    raise FileNotFoundError(
++        f"{root}: expected loop_config.json, loop/loop_config.json, or loop.json"
++    )
++
++
++def _trainer_options(meta: dict[str, Any]) -> dict[str, Any]:
++    return (meta.get("training") or {}).get("cfg") or {}
++
++
++def is_control_bundle(path: str | Path) -> bool:
++    """Identify a depth-one control without loading any adapter tensors."""
++    manifest, meta = _read_loop_manifest(path)
++    options = meta if manifest.name == "loop.json" else _trainer_options(meta)
++    return bool(options.get("control", False))
++
++
 +def load_loop_bundle(path: str | Path, *, zero: bool = False) -> LoopAdapterBundle:
 +    """Load either a raw trainer checkpoint (`ckpt/step-N` or `.../loop`) or a sushi export dir."""
-+    p = Path(path)
-+    if (p / "loop_config.json").is_file():
-+        bundle = _load_from_trainer_loop_dir(p)
-+    elif (p / "loop" / "loop_config.json").is_file():
-+        bundle = _load_from_trainer_loop_dir(p / "loop")
-+    elif (p / "loop.json").is_file():
-+        bundle = _load_from_sushi_export_dir(p)
++    manifest, meta = _read_loop_manifest(path)
++    if manifest.name == "loop.json":
++        bundle = _load_from_sushi_export_dir(manifest.parent, meta)
 +    else:
-+        raise FileNotFoundError(
-+            f"{p}: expected loop_config.json, loop/loop_config.json, or loop.json"
-+        )
++        bundle = _load_from_trainer_loop_dir(manifest.parent, meta)
 +    return bundle.zeroed() if zero else bundle
 +
 +
-+def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
-+    cfg: dict[str, Any] = json.loads((loop_dir / "loop_config.json").read_text())
++def _load_from_trainer_loop_dir(
++    loop_dir: Path, cfg: dict[str, Any]
++) -> LoopAdapterBundle:
 +    spec = cfg["spec"]
 +    if spec.get("lora_mode") != "stem":
 +        raise ValueError(f"only stem lora_mode is supported, got {spec.get('lora_mode')!r}")
@@ -667,7 +696,7 @@ index 0000000..398ec37
 +    core_start = int(spec["core_start"])
 +    core_end = int(spec["core_end"])
 +    passes = int(spec["passes"])
-+    tcfg = (cfg.get("training") or {}).get("cfg") or {}
++    tcfg = _trainer_options(cfg)
 +    lora_scale = float(tcfg.get("scale", 2.0))
 +    control = bool(tcfg.get("control", False))
 +
@@ -709,8 +738,9 @@ index 0000000..398ec37
 +    )
 +
 +
-+def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
-+    meta = json.loads((export_dir / "loop.json").read_text())
++def _load_from_sushi_export_dir(
++    export_dir: Path, meta: dict[str, Any]
++) -> LoopAdapterBundle:
 +    et = load_safetensors(str(export_dir / "entry.safetensors"))
 +    core_start, core_end = int(meta["core"][0]), int(meta["core"][1])
 +    passes = int(meta["passes"])
@@ -724,16 +754,18 @@ index 0000000..398ec37
 +        is_zero = bool(torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0)
 +        entries[q] = WorkspaceEntryWeights(gs=gs, gm=gm, a=a, b=b, is_zero=is_zero)
 +
-+    core_lora = (
-+        _extract_layer_lora_from_sushi_adapter(export_dir / "core")
-+        if (export_dir / "core" / "adapter_config.json").is_file()
-+        else {}
-+    )
-+    coda_lora = (
-+        _extract_layer_lora_from_sushi_adapter(export_dir / "coda")
-+        if (export_dir / "coda" / "adapter_config.json").is_file()
-+        else {}
-+    )
++    declared_parts = meta.get("adapters", {})
++
++    def load_part(part: str) -> dict[int, LayerLoRA]:
++        adapter_dir = export_dir / part
++        config = adapter_dir / "adapter_config.json"
++        if not config.is_file():
++            if part in declared_parts:
++                raise FileNotFoundError(f"{config}: required by loop.json")
++            return {}
++        return _extract_layer_lora_from_sushi_adapter(
++            adapter_dir, declared_parts.get(part)
++        )
 +
 +    return LoopAdapterBundle(
 +        core_start=core_start,
@@ -746,8 +778,8 @@ index 0000000..398ec37
 +        lora_scale=float(meta["lora_scale"]),
 +        control=bool(meta.get("control", False)),
 +        entries=entries,
-+        core_lora=core_lora,
-+        coda_lora=coda_lora,
++        core_lora=load_part("core"),
++        coda_lora=load_part("coda"),
 +    )
 diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
 new file mode 100644
@@ -2720,6 +2752,3 @@ index 0000000..cde1619
 +    act = torch.nn.functional.silu(d1.float()).to(torch.bfloat16) * d3
 +    exp_sh = lora_delta(act, raw.w2[0], raw.w2[1], 2.0, torch.bfloat16)
 +    assert torch.equal(got_sh, exp_sh)
--- 
-2.54.0 (Apple Git-157)
-

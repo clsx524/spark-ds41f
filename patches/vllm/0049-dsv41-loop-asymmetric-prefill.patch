@@ -3,8 +3,117 @@ From: clsx524 <clsx524@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 20:00:00 +0000
 Subject: [PATCH] Separate deep prompt prefill from shallow decode
 
+diff --git a/tests/models/test_deepseek_v4_1_ced_model.py b/tests/models/test_deepseek_v4_1_ced_model.py
+index 5712eee..40f1a46 100644
+--- a/tests/models/test_deepseek_v4_1_ced_model.py
++++ b/tests/models/test_deepseek_v4_1_ced_model.py
+@@ -6,6 +6,7 @@ The real model/layer forwards drive a small deterministic mathematical model;
+ attention kernels and mapped metadata are qualified by the GPU CED tests.
+ """
+ 
++import json
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -42,6 +43,56 @@ def test_piecewise_capture_refreshes_compacted_indices_after_metadata_staging():
+     assert inputs["ced_indices"] is indices
+ 
+ 
++def test_asymmetric_dummy_capture_runs_only_one_core_visit():
++    from dsv41_loop.native import NativeLoop
++    from dsv41_loop.plugin import LoopRuntimeConfig
++
++    from vllm.models.deepseek_v4_1.nvidia.model_state import DeepseekV41ModelState
++
++    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
++    state.supports_mm_inputs = False
++    state.prompt_embeds_state = state.rope_state = None
++    state.ced_state = state.steering = None
++    state.lookback_token_ids = torch.zeros(2, 4, dtype=torch.int64)
++    state.disk_engram_models = []
++    state.loop_asymmetric = True
++    inputs = state.prepare_dummy_inputs(2, 12)
++
++    model = SimpleNamespace(start_layer=0, end_layer=3, layers=[None] * 3)
++    loop = NativeLoop(
++        LoopRuntimeConfig("adapter", 2, False, 0.0, "prev", False, decode_depth=1),
++        SimpleNamespace(core_start=1, core_end=2),
++    )
++    step = loop.step(model, 12, is_prefill=inputs.get("loop_prefill"))
++    assert [idx for idx, _ in step.layers()] == [0, 1, 2]
++    torch.testing.assert_close(
++        inputs["lookback_token_ids"], torch.full((2, 4), -1, dtype=torch.int64)
++    )
++
++
++@pytest.mark.parametrize(
++    ("depth", "control", "boundary"), [(1, False, 2), (1, True, None), (2, False, None)]
++)
++@pytest.mark.parametrize("sushi", [False, True])
++def test_configured_loop_keeps_stock_ced_only_in_noncontrol_depth_one(
++    monkeypatch, tmp_path, depth, control, boundary, sushi
++):
++    from vllm.models.deepseek_v4_1.ced import ced_decoder_start
++
++    if sushi:
++        (tmp_path / "loop.json").write_text(json.dumps({"control": control}))
++    else:
++        (tmp_path / "loop").mkdir()
++        (tmp_path / "loop/loop_config.json").write_text(
++            json.dumps({"training": {"cfg": {"control": control}}})
++        )
++    monkeypatch.setenv("DSV41_LOOP_DIR", str(tmp_path))
++    monkeypatch.setenv("DSV41_LOOP_DEPTH", str(depth))
++    monkeypatch.setenv("DSV41_LOOP_DECODE_DEPTH", "1")
++    config = SimpleNamespace(compress_ratios=[4, 0, 1], kv_source_layer_ids=[0, 2])
++    assert ced_decoder_start(config) == boundary
++
++
+ @pytest.mark.parametrize("rows", [1, 8, 19])
+ @pytest.mark.parametrize("strided", [False, True])
+ def test_attention_returns_owned_projection_without_copy(rows, strided):
+@@ -283,6 +334,7 @@ def test_ced_global_context_and_full_row_output_abi(monkeypatch, compact):
+     shared: dict[str, torch.Tensor | int] = {}
+     row_work: list[tuple[str, int, int]] = []
+     target = SimpleNamespace(
++        _loop=None,
+         embed_input_ids=lambda _: inputs,
+         prefill_sp_min_rows=0,
+         disk_engram=False,
+@@ -431,6 +483,7 @@ def test_decoder_layer_and_model_release_transient_activations_early(monkeypatch
+ 
+     inputs = torch.ones((4, 2), dtype=torch.float32)
+     target = SimpleNamespace(
++        _loop=None,
+         embed_input_ids=lambda _: inputs.clone(),
+         use_mega_moe=False,
+         use_sequence_parallel=False,
+diff --git a/tests/models/test_deepseek_v4_1_ced_sp.py b/tests/models/test_deepseek_v4_1_ced_sp.py
+index 08f41a9..d7f874a 100644
+--- a/tests/models/test_deepseek_v4_1_ced_sp.py
++++ b/tests/models/test_deepseek_v4_1_ced_sp.py
+@@ -148,6 +148,7 @@ def test_sp_ced_boundary_matches_full_carry(monkeypatch, world_size, rows, selec
+ 
+             layer.attn.forward, layer.ffn.forward, layer.mhc.pre = attn, ffn, track_pre
+         target = SimpleNamespace(
++            _loop=None,
+             embed_input_ids=lambda _: inputs,
+             prefill_sp_min_rows=min_rows,
+             prefill_sp_unreduced=False,
+diff --git a/tests/models/test_deepseek_v4_1_glp.py b/tests/models/test_deepseek_v4_1_glp.py
+index bd8d8b5..0172169 100644
+--- a/tests/models/test_deepseek_v4_1_glp.py
++++ b/tests/models/test_deepseek_v4_1_glp.py
+@@ -555,6 +555,7 @@ def test_ced_compaction_aligns_steer_rows_for_attention_and_fold(monkeypatch):
+     shared: dict[str, torch.Tensor | int] = {}
+     row_work: list[tuple[str, int, int]] = []
+     target = SimpleNamespace(
++        _loop=None,
+         embed_input_ids=lambda _: inputs,
+         prefill_sp_min_rows=0,
+         disk_engram=False,
 diff --git a/tests/models/test_deepseek_v4_1_l2_schedule.py b/tests/models/test_deepseek_v4_1_l2_schedule.py
-index a11f9f1..22274e0 100644
+index a11f9f1..2f0666a 100644
 --- a/tests/models/test_deepseek_v4_1_l2_schedule.py
 +++ b/tests/models/test_deepseek_v4_1_l2_schedule.py
 @@ -11,7 +11,7 @@ import torch
@@ -16,14 +125,50 @@ index a11f9f1..22274e0 100644
  
  
  @pytest.fixture
-@@ -180,6 +180,35 @@ def test_engram_layer_moves_next_after_its_projection(segments, issued):
+@@ -20,7 +20,7 @@ def issued(monkeypatch):
+     not recorded)."""
+     calls = []
+ 
+-    def issue(plan, rows):
++    def issue(plan, rows, *, limit_rows=True):
+         if plan is not None:
+             calls.append((plan, rows))
+ 
+@@ -90,6 +90,12 @@ def test_next_window_between_engram_projection_and_all_gather(monkeypatch):
+ 
+ 
+ class _Plan(tuple):
++    device = torch.device("cpu")
++
++    @property
++    def segs(self):
++        return self
++
+     def describe(self):
+         return ", ".join(self)
+ 
+@@ -180,6 +186,49 @@ def test_engram_layer_moves_next_after_its_projection(segments, issued):
      assert not rest and plan[-2:] == ("indexer.wq_b", "indexer.weights_proj")
  
  
++@pytest.mark.parametrize("rows", [6, 257])
 +def test_last_core_layer_prefetches_loop_entry_only_on_the_back_edge(
-+    monkeypatch, segments, issued,
++    monkeypatch, segments, rows
 +):
++    backend = l2_prefetch._l2pf
++    launched = []
++    prefetcher = object.__new__(backend.L2Prefetcher)
++    prefetcher.device = torch.device("cpu")
++    prefetcher.side = SimpleNamespace(wait_stream=lambda stream: None, cuda_stream=0)
++    monkeypatch.setattr(backend.L2Prefetcher, "get", lambda device: prefetcher)
++    monkeypatch.setattr(backend, "_MAX_TOKENS", 256)
++    monkeypatch.setattr(
++        backend, "_get_launcher", lambda: lambda plan, _: launched.append(plan)
++    )
++    monkeypatch.setattr(backend, "_prefetch_allowed", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: object())
 +    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(l2_prefetch, "ENABLED", True)
 +    monkeypatch.setattr(l2_prefetch, "warmup", lambda: True)
 +    layers = [_layer(), _layer(indexer=True), _layer(), _layer()]
 +    for layer in layers:
@@ -40,18 +185,29 @@ index a11f9f1..22274e0 100644
 +    end = layers[2]
 +    hook = end.ffn.experts._l2_prefetch_pre_reduce_hook
 +    end.attn._l2pf_loop_back = True
-+    hook(6)
++    hook(rows)
 +    end.attn._l2pf_loop_back = False
-+    hook(6)
-+    (back, back_rows), (coda, coda_rows) = issued
-+    assert back[-2:] == ("indexer.wq_b", "indexer.weights_proj")
-+    assert coda[-2:] == ("wqa_wkv", "wq_b")
-+    assert back_rows == coda_rows == 6
++    hook(rows)
++    expected = [("indexer.wq_b", "indexer.weights_proj")]
++    if rows <= 256:
++        expected.append(("wqa_wkv", "wq_b"))
++    assert [plan[-2:] for plan in launched] == expected
 +
 +
  def test_decode_shared_experts_launch_after_router_gate():
      from contextlib import nullcontext
  
+@@ -312,7 +361,9 @@ def test_wo_and_comp_windows_take_the_band_of_the_rows(monkeypatch):
+ 
+ def test_issue_launches_the_selected_band(monkeypatch):
+     launched = []
+-    prefetcher = SimpleNamespace(issue=lambda plan, rows: launched.append((plan, rows)))
++    prefetcher = SimpleNamespace(
++        issue=lambda plan, rows, *, limit_rows: launched.append((plan, rows))
++    )
+     monkeypatch.setattr(l2_prefetch, "ENABLED", True)
+     monkeypatch.setattr(
+         l2_prefetch._l2pf.L2Prefetcher,
 diff --git a/tests/models/test_deepseek_v4_1_sp_prefill.py b/tests/models/test_deepseek_v4_1_sp_prefill.py
 index c0b792d..c583a5f 100644
 --- a/tests/models/test_deepseek_v4_1_sp_prefill.py
@@ -72,6 +228,143 @@ index c0b792d..c583a5f 100644
              embed_input_ids=lambda input_ids: table[input_ids],
              embed_tokens=_Embedding(table, world),
              prefill_sp_min_rows=4,
+diff --git a/tests/v1/core/test_asymmetric_loop_scheduler.py b/tests/v1/core/test_asymmetric_loop_scheduler.py
+new file mode 100644
+index 0000000..d8ca51b
+--- /dev/null
++++ b/tests/v1/core/test_asymmetric_loop_scheduler.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import pytest
++
++from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.core.sched.scheduler import Scheduler
++from vllm.v1.outputs import ModelRunnerOutput
++
++from .utils import create_requests, create_scheduler
++
++pytestmark = pytest.mark.cpu_test
++
++
++def _complete_step(
++    scheduler: Scheduler, step: SchedulerOutput, sampled_tokens: list[int]
++) -> None:
++    (req_id,) = step.num_scheduled_tokens
++    scheduler.update_from_output(
++        step,
++        ModelRunnerOutput(
++            req_ids=[req_id],
++            req_id_to_index={req_id: 0},
++            sampled_token_ids=[sampled_tokens],
++            logprobs=None,
++            prompt_logprobs_dict={},
++            pooler_output=[],
++        ),
++    )
++
++
++def test_waiting_prompt_interleaves_with_async_speculative_decode():
++    scheduler = create_scheduler(
++        use_v2_model_runner=True,
++        async_scheduling=True,
++        max_num_seqs=2,
++        num_speculative_tokens=3,
++        speculative_method="ngram_gpu",
++        max_num_batched_tokens=8,
++        max_model_len=128,
++    )
++    scheduler.loop_asymmetric = True
++    (running,) = create_requests(num_requests=1, num_tokens=4, req_ids=["running"])
++    (waiting,) = create_requests(num_requests=1, num_tokens=12, req_ids=["waiting"])
++    scheduler.add_request(running)
++    initial = scheduler.schedule()
++    assert initial.loop_prefill and initial.num_scheduled_tokens == {"running": 4}
++
++    scheduler.add_request(waiting)
++    decode = scheduler.schedule()
++    assert not decode.loop_prefill and decode.num_scheduled_tokens == {"running": 4}
++    assert decode.scheduled_spec_decode_tokens == {"running": [-1, -1, -1]}
++    _complete_step(scheduler, initial, [101])
++
++    first_chunk = scheduler.schedule()
++    assert first_chunk.loop_prefill
++    assert first_chunk.num_scheduled_tokens == {"waiting": 8}
++    _complete_step(scheduler, decode, [102])
++
++    decode = scheduler.schedule()
++    assert not decode.loop_prefill and decode.num_scheduled_tokens == {"running": 4}
++    _complete_step(scheduler, first_chunk, [])
++
++    last_chunk = scheduler.schedule()
++    assert last_chunk.loop_prefill and last_chunk.num_scheduled_tokens == {"waiting": 4}
++    assert not last_chunk.scheduled_spec_decode_tokens
++    _complete_step(scheduler, decode, [103])
++    _complete_step(scheduler, last_chunk, [104])
++    assert list(running.output_token_ids) == [101, 102, 103]
++    assert list(waiting.output_token_ids) == [104]
++
++
++@pytest.mark.parametrize("max_chunk", [4, 16])
++def test_preempted_completion_replays_at_decode_depth(max_chunk):
++    scheduler = create_scheduler(use_v2_model_runner=True)
++    scheduler.loop_asymmetric = True
++    (request,) = create_requests(num_requests=1, num_tokens=6)
++    scheduler.add_request(request)
++    for token in [101, 102, 103]:
++        _complete_step(scheduler, scheduler.schedule(), [token])
++
++    scheduler.running.remove(request)
++    scheduler._preempt_request(request, 0.0)
++    scheduler.max_num_scheduled_tokens = max_chunk
++
++    # Stop at the original prompt boundary, both when the request is first
++    # readmitted and when an already-running chunk reaches the boundary.
++    remaining = 6
++    while remaining:
++        step = scheduler.schedule()
++        expected = min(remaining, max_chunk)
++        assert step.loop_prefill
++        assert step.num_scheduled_tokens == {request.request_id: expected}
++        _complete_step(scheduler, step, [])
++        remaining -= expected
++
++    replay = scheduler.schedule()
++    assert not replay.loop_prefill
++    assert replay.num_scheduled_tokens == {request.request_id: 3}
++    _complete_step(scheduler, replay, [104])
++    assert list(request.output_token_ids) == [101, 102, 103, 104]
++
++
++def test_allocation_blocked_prompt_does_not_idle_decode():
++    scheduler = create_scheduler(
++        use_v2_model_runner=True,
++        num_blocks=5,
++        block_size=16,
++    )
++    scheduler.loop_asymmetric = True
++    (running,) = create_requests(num_requests=1, num_tokens=16, req_ids=["running"])
++    (waiting,) = create_requests(num_requests=1, num_tokens=64, req_ids=["waiting"])
++    scheduler.add_request(running)
++    _complete_step(scheduler, scheduler.schedule(), [101])
++    _complete_step(scheduler, scheduler.schedule(), [102])
++    scheduler.add_request(waiting)
++
++    step = scheduler.schedule()
++    assert not step.loop_prefill and step.num_scheduled_tokens == {"running": 1}
++    _complete_step(scheduler, step, [103])
++    assert list(running.output_token_ids) == [101, 102, 103]
++
++
++def test_streaming_input_cannot_enter_asymmetric_schedule():
++    scheduler = create_scheduler(use_v2_model_runner=True)
++    scheduler.loop_asymmetric = True
++    (request,) = create_requests(num_requests=1)
++    request.resumable = True
++    with pytest.raises(ValueError, match="does not support streaming input"):
++        scheduler.add_request(request)
++    assert not scheduler.has_unfinished_requests()
 diff --git a/tests/v1/worker/test_gpu_warmup_blocks.py b/tests/v1/worker/test_gpu_warmup_blocks.py
 index bf4a8ab..9eb3118 100644
 --- a/tests/v1/worker/test_gpu_warmup_blocks.py
@@ -116,11 +409,48 @@ index c62ea94..a02afa5 100644
  
      assert (
          run_mixed_prefill_decode_warmup(
+diff --git a/vllm/models/deepseek_v4_1/l2_prefetch.py b/vllm/models/deepseek_v4_1/l2_prefetch.py
+index 4ab5750..f903081 100644
+--- a/vllm/models/deepseek_v4_1/l2_prefetch.py
++++ b/vllm/models/deepseek_v4_1/l2_prefetch.py
+@@ -219,12 +219,19 @@ def kernel_calls() -> list:
+     ]
+ 
+ 
+-def issue(plan: _l2pf.L2PrefetchPlan | RowBandPlans | None, num_tokens: int) -> None:
++def issue(
++    plan: _l2pf.L2PrefetchPlan | RowBandPlans | None,
++    num_tokens: int,
++    *,
++    limit_rows: bool = True,
++) -> None:
+     if isinstance(plan, RowBandPlans):
+         # Chosen as the window is issued: under capture, once for the graph's rows.
+         plan = plan.select(num_tokens)
+     if ENABLED and plan is not None and plan.segs is not None:
+-        _l2pf.L2Prefetcher.get(plan.segs.device).issue(plan, num_tokens)
++        _l2pf.L2Prefetcher.get(plan.segs.device).issue(
++            plan, num_tokens, limit_rows=limit_rows
++        )
+ 
+ 
+ def join() -> None:
 diff --git a/vllm/models/deepseek_v4_1/nvidia/model.py b/vllm/models/deepseek_v4_1/nvidia/model.py
-index cd1f891..beec288 100644
+index c169a5e..bc89fc1 100644
 --- a/vllm/models/deepseek_v4_1/nvidia/model.py
 +++ b/vllm/models/deepseek_v4_1/nvidia/model.py
-@@ -962,6 +962,30 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -318,7 +318,9 @@ class DeepseekV4DecoderLayer(nn.Module):
+             object.__setattr__(
+                 self.ffn.experts,
+                 "_l2_prefetch_pre_reduce_hook",
+-                lambda n, p=hooked: l2_prefetch.issue(p, n),
++                lambda n, *, limit_rows=True, p=hooked: l2_prefetch.issue(
++                    p, n, limit_rows=limit_rows
++                ),
+             )
+         return " | ".join(
+             f"{label} {plan.describe() if plan else '-'}"
+@@ -968,6 +970,33 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
      def _build_l2_prefetch(self) -> None:
          layers = list(islice(self.layers, self.start_layer, self.end_layer))
          self._l2pf_ready = build_l2_prefetch_plans(layers, self.start_layer)
@@ -143,15 +473,18 @@ index cd1f891..beec288 100644
 +
 +        def prefetch_next(num_tokens: int) -> None:
 +            # Capture records the plan selected for this visit.
-+            hook = loop_back if attn._l2pf_loop_back else coda
-+            if hook is not None:
-+                hook(num_tokens)
++            if attn._l2pf_loop_back:
++                if loop_back is not None:
++                    # Only the recurrent NEXT window also serves wide prefill.
++                    loop_back(num_tokens, limit_rows=False)
++            elif coda is not None:
++                coda(num_tokens)
 +
 +        object.__setattr__(end.ffn.experts, hook_name, prefetch_next)
  
      def forward(
          self,
-@@ -971,6 +995,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -977,6 +1006,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
          inputs_embeds: torch.Tensor | None = None,
          lookback_token_ids: torch.Tensor | None = None,
          ced_indices: torch.Tensor | None = None,
@@ -160,7 +493,7 @@ index cd1f891..beec288 100644
      ) -> torch.Tensor | IntermediateTensors:
          loop = self._loop
          if loop is not None and ced_indices is not None:
-@@ -1107,7 +1133,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -1113,7 +1144,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
          layers = enumerate(
              islice(self.layers, self.start_layer, self.end_layer), self.start_layer
          )
@@ -173,7 +506,7 @@ index cd1f891..beec288 100644
          if loop_step is not None:
              layers = loop_step.layers()
          with kernels.async_sinkhorn(use_async_sinkhorn):
-@@ -1150,6 +1180,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+@@ -1156,6 +1191,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                  carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
                  if loop_step is not None:
                      carry = loop_step.enter(idx, layer, carry, kernels.wait_sinkhorn)
@@ -184,7 +517,7 @@ index cd1f891..beec288 100644
                  hidden_states = pre_mix = post_mix = res_mix = residual = None
                  try:
                      hidden_states, residual, post_mix, res_mix, pre_mix = layer(
-@@ -1865,6 +1899,8 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
+@@ -1871,6 +1910,8 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
          inputs_embeds: torch.Tensor | None = None,
          lookback_token_ids: torch.Tensor | None = None,
          ced_indices: torch.Tensor | None = None,
@@ -193,7 +526,7 @@ index cd1f891..beec288 100644
      ) -> torch.Tensor | IntermediateTensors:
          hidden_states = self.model(
              input_ids,
-@@ -1873,6 +1909,7 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
+@@ -1879,6 +1920,7 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
              inputs_embeds,
              lookback_token_ids=lookback_token_ids,
              ced_indices=ced_indices,
@@ -202,7 +535,7 @@ index cd1f891..beec288 100644
          return hidden_states
  
 diff --git a/vllm/models/deepseek_v4_1/nvidia/model_state.py b/vllm/models/deepseek_v4_1/nvidia/model_state.py
-index cd05fe7..4769b4b 100644
+index cd05fe7..f687ec1 100644
 --- a/vllm/models/deepseek_v4_1/nvidia/model_state.py
 +++ b/vllm/models/deepseek_v4_1/nvidia/model_state.py
 @@ -19,6 +19,7 @@ from vllm.models.deepseek_v4_1.ced import (
@@ -221,20 +554,16 @@ index cd05fe7..4769b4b 100644
          self.ced_state: CEDState | None = None
          self._ced_prompt_logprobs: set[str] = set()
          self._ced_prefix_start: dict[str, int] = {}
-@@ -307,6 +309,13 @@ class DeepseekV41ModelState(DefaultModelState):
-             and not any(req in self._ced_recovery_prompt_end for req in req_ids)
-         )
+@@ -696,6 +698,9 @@ class DeepseekV41ModelState(DefaultModelState):
  
-+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-+        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
 +        if self.loop_asymmetric:
-+            # Asymmetric loop graphs always specialize to shallow decode.
++            # Full decode graphs specialize the model to the shallow pass schedule.
 +            model_inputs["loop_prefill"] = False
-+        return model_inputs
-+
-     def finalize_cudagraph_inputs(self, model_inputs, cg_mode):
-         if cg_mode == CUDAGraphMode.PIECEWISE:
-             # prepare_attn stages CED after prepare_dummy_inputs. Capture the
+         if self.ced_state is not None:
+             # FULL descriptors may pad a short request far beyond128 rows.
+             # Capture their noncompact branch, regardless of dummy split;
 diff --git a/vllm/models/deepseek_v4_1/nvidia/vl_model.py b/vllm/models/deepseek_v4_1/nvidia/vl_model.py
 index 2ebb7c0..645db77 100644
 --- a/vllm/models/deepseek_v4_1/nvidia/vl_model.py
@@ -256,6 +585,23 @@ index 2ebb7c0..645db77 100644
          )
  
      def checkpoint_file_weight_filter(self, name: str) -> bool:
+diff --git a/vllm/models/glm5next/nvidia/l2_prefetch.py b/vllm/models/glm5next/nvidia/l2_prefetch.py
+index fce5cde..30a6649 100644
+--- a/vllm/models/glm5next/nvidia/l2_prefetch.py
++++ b/vllm/models/glm5next/nvidia/l2_prefetch.py
+@@ -650,8 +650,10 @@ class L2Prefetcher:
+             cls._instances[idx] = inst
+         return inst
+ 
+-    def issue(self, plan: L2PrefetchPlan | None, num_tokens: int) -> None:
+-        if plan is None or plan.segs is None or num_tokens > _MAX_TOKENS:
++    def issue(
++        self, plan: L2PrefetchPlan | None, num_tokens: int, *, limit_rows: bool = True
++    ) -> None:
++        if plan is None or plan.segs is None or (limit_rows and num_tokens > _MAX_TOKENS):
+             return
+         launch = _get_launcher()
+         if launch is None or not _prefetch_allowed():
 diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
 index 3c9be40..3ac5fda 100644
 --- a/vllm/v1/core/sched/output.py
@@ -719,10 +1065,10 @@ index d2febed..e8e816f 100644
              req_ids = ["_warmup_greedy_"]
              next_block_id = 1
 diff --git a/vllm_loop/dsv41_loop/native.py b/vllm_loop/dsv41_loop/native.py
-index 4179ac2..1142088 100644
+index aff670e..cbb172f 100644
 --- a/vllm_loop/dsv41_loop/native.py
 +++ b/vllm_loop/dsv41_loop/native.py
-@@ -117,6 +117,19 @@ class NativeLoop:
+@@ -115,6 +115,19 @@ class NativeLoop:
              raise ValueError("dsv41_loop requires full-row prefill without CED")
          if config.parallel_config.pipeline_parallel_size != 1:
              raise ValueError("dsv41_loop requires a single pipeline stage")
@@ -742,7 +1088,7 @@ index 4179ac2..1142088 100644
          spec = config.speculative_config
          if spec is not None and not spec.use_dspark():
              raise ValueError("dsv41_loop only supports DSpark speculative decoding")
-@@ -174,17 +187,26 @@ class NativeLoop:
+@@ -172,17 +185,26 @@ class NativeLoop:
          # Release the CPU checkpoint once all rank-local weights are on device.
          self.bundle = None
          logger.info(
@@ -774,7 +1120,7 @@ index 4179ac2..1142088 100644
          self.pass_idx = 0
          self.anchor = self.anchor_pre = self.first = self.previous = self.topk = None
  
-@@ -192,7 +214,7 @@ class LoopStep:
+@@ -190,7 +212,7 @@ class LoopStep:
          model, loop = self.model, self.loop
          for idx in range(model.start_layer, loop.core_start):
              yield idx, model.layers[idx]
@@ -783,7 +1129,7 @@ index 4179ac2..1142088 100644
              self.pass_idx = p
              for idx in range(loop.core_start, loop.core_end):
                  yield idx, model.layers[idx]
-@@ -201,7 +223,8 @@ class LoopStep:
+@@ -199,7 +221,8 @@ class LoopStep:
  
      def enter(self, idx, layer, carry, wait_sinkhorn):
          loop, model, p = self.loop, self.model, self.pass_idx
@@ -793,7 +1139,7 @@ index 4179ac2..1142088 100644
              residual, res_mix, post_mix, pre_mix, out = carry
              if residual.is_cuda:
                  wait_sinkhorn(residual.device)
-@@ -214,7 +237,7 @@ class LoopStep:
+@@ -212,7 +235,7 @@ class LoopStep:
                  self.anchor = self.anchor_pre = self.first = self.previous = self.topk = None
              elif p == 0:
                  self.anchor, self.anchor_pre = state, pre_mix
@@ -802,7 +1148,7 @@ index 4179ac2..1142088 100644
                      state = state.clone()
                      attn = layer.attn
                      if attn.compress_ratio and not attn.is_index_source:
-@@ -229,7 +252,7 @@ class LoopStep:
+@@ -227,7 +250,7 @@ class LoopStep:
                          self.previous = state
                  entry = loop.entries[min(p, loop.trained_passes - 1)]
                  if entry.is_zero:
@@ -811,7 +1157,7 @@ index 4179ac2..1142088 100644
                  else:
                      state = entry_apply(
                          self.anchor, state, entry.gs, entry.gm, entry.a, entry.b,
-@@ -237,9 +260,13 @@ class LoopStep:
+@@ -235,9 +258,13 @@ class LoopStep:
                      )
                  pre_mix = self.anchor_pre
              carry = [None, None, None, pre_mix, state]
@@ -828,7 +1174,7 @@ index 4179ac2..1142088 100644
              if lora is not None and lora.has_shared_expert_lora():
                  layer.ffn.shared_experts._loop_lora = lora
 diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
-index 26af682..08d1637 100644
+index 68deafb..58f5823 100644
 --- a/vllm_loop/dsv41_loop/plugin.py
 +++ b/vllm_loop/dsv41_loop/plugin.py
 @@ -9,7 +9,8 @@ The separate reference backend requires eager and ``--no-swa-bounded-replay``.
@@ -841,7 +1187,7 @@ index 26af682..08d1637 100644
      DSV41_LOOP_ZERO         "1" to zero all entry gates and disable LoRA
                              (for T=2(zero) vs T=1 parity checks).
      DSV41_LOOP_CD_OMEGA     LoopCD-Hidden strength omega (default 0.0; 0.3 = on).
-@@ -55,6 +56,11 @@ class LoopRuntimeConfig:
+@@ -56,6 +57,11 @@ class LoopRuntimeConfig:
      cd_omega: float
      cd_ref: str
      anchor_only: bool
@@ -853,7 +1199,7 @@ index 26af682..08d1637 100644
  
      @classmethod
      def from_env(cls) -> LoopRuntimeConfig | None:
-@@ -64,6 +70,10 @@ class LoopRuntimeConfig:
+@@ -65,6 +71,10 @@ class LoopRuntimeConfig:
          depth = int(os.environ.get("DSV41_LOOP_DEPTH", "1"))
          if depth < 1:
              raise ValueError(f"DSV41_LOOP_DEPTH must be >= 1, got {depth}")
@@ -861,10 +1207,10 @@ index 26af682..08d1637 100644
 +        decode_depth = int(raw_decode) if raw_decode else None
 +        if decode_depth is not None and not 1 <= decode_depth <= depth:
 +            raise ValueError("DSV41_LOOP_DECODE_DEPTH must be between 1 and DSV41_LOOP_DEPTH")
+         if depth == 1 and not is_control_bundle(loop_dir):
+             return None
          zero = os.environ.get("DSV41_LOOP_ZERO", "0").strip().lower() in ("1", "true", "yes")
-         cd_omega = float(os.environ.get("DSV41_LOOP_CD_OMEGA", "0.0"))
-         cd_ref = os.environ.get("DSV41_LOOP_CD_REF", "prev").strip().lower()
-@@ -81,6 +91,7 @@ class LoopRuntimeConfig:
+@@ -84,6 +94,7 @@ class LoopRuntimeConfig:
              cd_omega=cd_omega,
              cd_ref=cd_ref,
              anchor_only=anchor_only,
@@ -872,7 +1218,7 @@ index 26af682..08d1637 100644
          )
  
  
-@@ -642,6 +653,8 @@ def register() -> None:
+@@ -645,6 +656,8 @@ def register() -> None:
      if current_platform.is_device_capability_family(120):
          # SM12x selects deepseek_v4_1, whose TileLang model owns recurrence.
          return
@@ -882,10 +1228,70 @@ index 26af682..08d1637 100644
      logger.info(
          "dsv41_loop enabled: dir=%s depth=%d zero=%s cd_omega=%.3f cd_ref=%s "
 diff --git a/vllm_loop/tests/test_native_loop.py b/vllm_loop/tests/test_native_loop.py
-index 9935aab..a58d213 100644
+index 9935aab..250f602 100644
 --- a/vllm_loop/tests/test_native_loop.py
 +++ b/vllm_loop/tests/test_native_loop.py
-@@ -78,6 +78,46 @@ class NativeLoopTest(unittest.TestCase):
+@@ -1,14 +1,58 @@
++import json
+ import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
+ from types import SimpleNamespace
+ 
+ import torch
++from safetensors.torch import save_file
+ 
+-from dsv41_loop.math_ops import LayerLoRA, WorkspaceEntryWeights
++from dsv41_loop.math_ops import LayerLoRA, WorkspaceEntryWeights, load_loop_bundle
+ from dsv41_loop.native import LoopStep, NativeLoop, shard_stem
+ from dsv41_loop.plugin import LoopRuntimeConfig
+ 
+ 
+ class NativeLoopTest(unittest.TestCase):
++    def test_sushi_bundle_requires_declared_parts_layers_and_targets(self):
++        with TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            parts = {
++                "core": {"layers": [1], "targets": ["wq_a"]},
++                "coda": {"layers": [2], "targets": ["wq_a"]},
++            }
++            (root / "loop.json").write_text(json.dumps({
++                "core": [1, 2], "passes": 2, "hidden": 1, "hc_mult": 1,
++                "entry_rank": 1, "lora_rank": 1, "lora_scale": 2, "adapters": parts,
++            }))
++            save_file({
++                f"entry.p1.{name}": torch.ones(1, 1)
++                for name in ("gs", "gm", "a", "b")
++            }, str(root / "entry.safetensors"))
++            for part, layer in (("core", 1), ("coda", 2)):
++                directory = root / part
++                with self.assertRaisesRegex(
++                    FileNotFoundError, f"{part}/adapter_config.json"
++                ):
++                    load_loop_bundle(root)
++                directory.mkdir()
++                config = {"adapter_layers": [layer], "targets": ["wq_a"]}
++                (directory / "adapter_config.json").write_text(json.dumps(config))
++                save_file({
++                    f"blocks.{layer}.attn.linears.wq_a.lora_{factor}": torch.ones(1, 1)
++                    for factor in ("a", "b")
++                }, str(directory / "adapter.safetensors"))
++
++            bundle = load_loop_bundle(root)
++            self.assertEqual(list(bundle.core_lora), [1])
++            self.assertEqual(list(bundle.coda_lora), [2])
++            for mismatch in ({"adapter_layers": []}, {"targets": []}):
++                with self.subTest(mismatch=mismatch):
++                    (root / "coda/adapter_config.json").write_text(
++                        json.dumps(config | mismatch)
++                    )
++                    with self.assertRaisesRegex(ValueError, "do not match loop.json"):
++                        load_loop_bundle(root)
++
+     def test_tp3_projection_shards_cover_all_eight_checkpoint_groups(self):
+         width, out = 8, 2
+         q = torch.arange(8 * width).reshape(1, -1).float()
+@@ -78,6 +122,46 @@ class NativeLoopTest(unittest.TestCase):
          self.assertEqual(layers[1].attn._loop_pass, 0)
          self.assertIsNone(layers[2].attn._loop_lora)
  
@@ -932,140 +1338,3 @@ index 9935aab..a58d213 100644
      @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA graph capture")
      def test_decode_graph_replays_with_live_slots_and_distinct_pass_pages(self):
          device = torch.device("cuda")
-diff --git a/tests/v1/core/test_asymmetric_loop_scheduler.py b/tests/v1/core/test_asymmetric_loop_scheduler.py
-new file mode 100644
-index 0000000..d8ca51b
---- /dev/null
-+++ b/tests/v1/core/test_asymmetric_loop_scheduler.py
-@@ -0,0 +1,131 @@
-+# SPDX-License-Identifier: Apache-2.0
-+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+
-+import pytest
-+
-+from vllm.v1.core.sched.output import SchedulerOutput
-+from vllm.v1.core.sched.scheduler import Scheduler
-+from vllm.v1.outputs import ModelRunnerOutput
-+
-+from .utils import create_requests, create_scheduler
-+
-+pytestmark = pytest.mark.cpu_test
-+
-+
-+def _complete_step(
-+    scheduler: Scheduler, step: SchedulerOutput, sampled_tokens: list[int]
-+) -> None:
-+    (req_id,) = step.num_scheduled_tokens
-+    scheduler.update_from_output(
-+        step,
-+        ModelRunnerOutput(
-+            req_ids=[req_id],
-+            req_id_to_index={req_id: 0},
-+            sampled_token_ids=[sampled_tokens],
-+            logprobs=None,
-+            prompt_logprobs_dict={},
-+            pooler_output=[],
-+        ),
-+    )
-+
-+
-+def test_waiting_prompt_interleaves_with_async_speculative_decode():
-+    scheduler = create_scheduler(
-+        use_v2_model_runner=True,
-+        async_scheduling=True,
-+        max_num_seqs=2,
-+        num_speculative_tokens=3,
-+        speculative_method="ngram_gpu",
-+        max_num_batched_tokens=8,
-+        max_model_len=128,
-+    )
-+    scheduler.loop_asymmetric = True
-+    (running,) = create_requests(num_requests=1, num_tokens=4, req_ids=["running"])
-+    (waiting,) = create_requests(num_requests=1, num_tokens=12, req_ids=["waiting"])
-+    scheduler.add_request(running)
-+    initial = scheduler.schedule()
-+    assert initial.loop_prefill and initial.num_scheduled_tokens == {"running": 4}
-+
-+    scheduler.add_request(waiting)
-+    decode = scheduler.schedule()
-+    assert not decode.loop_prefill and decode.num_scheduled_tokens == {"running": 4}
-+    assert decode.scheduled_spec_decode_tokens == {"running": [-1, -1, -1]}
-+    _complete_step(scheduler, initial, [101])
-+
-+    first_chunk = scheduler.schedule()
-+    assert first_chunk.loop_prefill
-+    assert first_chunk.num_scheduled_tokens == {"waiting": 8}
-+    _complete_step(scheduler, decode, [102])
-+
-+    decode = scheduler.schedule()
-+    assert not decode.loop_prefill and decode.num_scheduled_tokens == {"running": 4}
-+    _complete_step(scheduler, first_chunk, [])
-+
-+    last_chunk = scheduler.schedule()
-+    assert last_chunk.loop_prefill and last_chunk.num_scheduled_tokens == {"waiting": 4}
-+    assert not last_chunk.scheduled_spec_decode_tokens
-+    _complete_step(scheduler, decode, [103])
-+    _complete_step(scheduler, last_chunk, [104])
-+    assert list(running.output_token_ids) == [101, 102, 103]
-+    assert list(waiting.output_token_ids) == [104]
-+
-+
-+@pytest.mark.parametrize("max_chunk", [4, 16])
-+def test_preempted_completion_replays_at_decode_depth(max_chunk):
-+    scheduler = create_scheduler(use_v2_model_runner=True)
-+    scheduler.loop_asymmetric = True
-+    (request,) = create_requests(num_requests=1, num_tokens=6)
-+    scheduler.add_request(request)
-+    for token in [101, 102, 103]:
-+        _complete_step(scheduler, scheduler.schedule(), [token])
-+
-+    scheduler.running.remove(request)
-+    scheduler._preempt_request(request, 0.0)
-+    scheduler.max_num_scheduled_tokens = max_chunk
-+
-+    # Stop at the original prompt boundary, both when the request is first
-+    # readmitted and when an already-running chunk reaches the boundary.
-+    remaining = 6
-+    while remaining:
-+        step = scheduler.schedule()
-+        expected = min(remaining, max_chunk)
-+        assert step.loop_prefill
-+        assert step.num_scheduled_tokens == {request.request_id: expected}
-+        _complete_step(scheduler, step, [])
-+        remaining -= expected
-+
-+    replay = scheduler.schedule()
-+    assert not replay.loop_prefill
-+    assert replay.num_scheduled_tokens == {request.request_id: 3}
-+    _complete_step(scheduler, replay, [104])
-+    assert list(request.output_token_ids) == [101, 102, 103, 104]
-+
-+
-+def test_allocation_blocked_prompt_does_not_idle_decode():
-+    scheduler = create_scheduler(
-+        use_v2_model_runner=True,
-+        num_blocks=5,
-+        block_size=16,
-+    )
-+    scheduler.loop_asymmetric = True
-+    (running,) = create_requests(num_requests=1, num_tokens=16, req_ids=["running"])
-+    (waiting,) = create_requests(num_requests=1, num_tokens=64, req_ids=["waiting"])
-+    scheduler.add_request(running)
-+    _complete_step(scheduler, scheduler.schedule(), [101])
-+    _complete_step(scheduler, scheduler.schedule(), [102])
-+    scheduler.add_request(waiting)
-+
-+    step = scheduler.schedule()
-+    assert not step.loop_prefill and step.num_scheduled_tokens == {"running": 1}
-+    _complete_step(scheduler, step, [103])
-+    assert list(running.output_token_ids) == [101, 102, 103]
-+
-+
-+def test_streaming_input_cannot_enter_asymmetric_schedule():
-+    scheduler = create_scheduler(use_v2_model_runner=True)
-+    scheduler.loop_asymmetric = True
-+    (request,) = create_requests(num_requests=1)
-+    request.resumable = True
-+    with pytest.raises(ValueError, match="does not support streaming input"):
-+        scheduler.add_request(request)
-+    assert not scheduler.has_unfinished_requests()
