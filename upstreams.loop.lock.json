@@ -16,10 +16,10 @@
         "upstream": "https://github.com/vllm-project/vllm.git",
         "revision": "0f8fa53acf43a9a6a7a1f7e6b196950c78cd6d7a"
       },
-      "patch_count": 744,
-      "patch_head": "1448f7318d60dabcee737bcfad9fc7cba490c33a",
-      "expected_tree": "9943f7f7e3e68a0ef8fe174540708229e33421b1",
-      "patchset_sha256": "93fb4bc37caf310a49d848a5a2bac608eccca5e56e53235298b51a96a48b8276"
+      "patch_count": 745,
+      "patch_head": "743d9b4a7fb848fe8cc967721e847e2702eb7ffa",
+      "expected_tree": "eb56a3a3414fa15bfd29d7c6ce94707c73a38f39",
+      "patchset_sha256": "f07fa952e38e55fc6212818f48d2f4d1f824bded5eaca10db4d9782fb081ca9c"
     },
     "vllm_base_image": {
       "kind": "oci",

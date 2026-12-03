@@ -160,12 +160,13 @@
       "ds41-fast-bf16-lookahead",
       "ds41-bundled-multidomain-hotlist",
       "tilelang-moe-down-stages-3-aligned128",
-      "decode-rope-empty-index-slice"
+      "decode-rope-empty-index-slice",
+      "tilelang-recurrent-depth"
     ],
-    "patch_head": "1448f7318d60dabcee737bcfad9fc7cba490c33a",
-    "expected_tree": "9943f7f7e3e68a0ef8fe174540708229e33421b1",
-    "patchset_sha256": "93fb4bc37caf310a49d848a5a2bac608eccca5e56e53235298b51a96a48b8276",
-    "patch_count": 744
+    "patch_head": "743d9b4a7fb848fe8cc967721e847e2702eb7ffa",
+    "expected_tree": "eb56a3a3414fa15bfd29d7c6ce94707c73a38f39",
+    "patchset_sha256": "f07fa952e38e55fc6212818f48d2f4d1f824bded5eaca10db4d9782fb081ca9c",
+    "patch_count": 745
   },
   "nccl": {
     "base_revision": "73cf112295c33aee2b895f329f592f2a9b4b0f97",

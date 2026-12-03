@@ -1,0 +1,905 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clsx524 <clsx524@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:00:00 +0000
+Subject: [PATCH] Run DS4.1 recurrence on the native SM12x TileLang model
+
+diff --git a/vllm/models/deepseek_v4_1/attention.py b/vllm/models/deepseek_v4_1/attention.py
+index 45d37dc..bb75188 100644
+--- a/vllm/models/deepseek_v4_1/attention.py
++++ b/vllm/models/deepseek_v4_1/attention.py
+@@ -599,13 +599,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+             max_position_embeddings=hf.max_position_embeddings,
+             compress_ratio=self.compress_ratio,
+         )
+-        self.swa_cache_layer = _Cache(
++        self._base_swa_cache = _Cache(
+             vllm_config,
+             f"{prefix}.swa_cache",
+             kind="swa",
+             window=self.window_size,
+             draft=self.is_draft,
+         )
++        self._loop_swa_caches = nn.ModuleList()
++        self._loop_pass = 0
++        self._loop_lora = None
++        self._has_loop_wo = False
+         self.compressor = (
+             DeepseekCompressor(
+                 vllm_config,
+@@ -640,6 +644,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         self.topk_indices_buffer = topk_indices_buffer
+         self._ready = False
+ 
++    @property
++    def swa_cache_layer(self):
++        return (
++            self._loop_swa_caches[self._loop_pass - 1]
++            if self._loop_pass
++            else self._base_swa_cache
++        )
++
++    def register_loop_caches(self, depth):
++        for step in range(1, depth):
++            self._loop_swa_caches.append(
++                _Cache(
++                    self.config,
++                    f"{self._base_swa_cache.prefix}_pass_{step}",
++                    kind="swa",
++                    window=self.window_size,
++                )
++            )
++
+     def get_attn_backend(self):
+         return self.backend_cls
+ 
+@@ -761,7 +784,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+ 
+     def _owned_caches(self) -> list:
+         """The cache layers this layer allocates: one per KV-cache group it joins."""
+-        caches = [self.swa_cache_layer]
++        caches = [self._base_swa_cache, *self._loop_swa_caches]
+         if self.is_kv_source:
+             caches.append(self)
+         if self.indexer is not None and self.indexer.owns_k:
+@@ -1610,6 +1633,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+             with kernels.mxfp8_inputs(gathered):
+                 qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+             del gathered
++            lora = self._loop_lora
++            if lora is not None and (lora.wq_a is not None or lora.wkv is not None):
++                from dsv41_loop.math_ops import lora_delta
++
++                for part, weights in zip(
++                    qr_kv.split((self.q_lora_rank, 512), dim=-1),
++                    (lora.wq_a, lora.wkv),
++                ):
++                    if weights is not None:
++                        part.add_(
++                            lora_delta(hidden_states, *weights, lora.scale, part.dtype)
++                        )
+             front = self._front(qr_kv, positions)
+             if front is None:
+                 qr, kv = qr_kv.split((self.q_lora_rank, 512), dim=-1)
+@@ -1661,6 +1696,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         elif self.n_local_heads > 0:
+             with kernels.mxfp8_inputs(q_cast):
+                 q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
++            lora = self._loop_lora
++            if lora is not None and lora.wq_b is not None:
++                from dsv41_loop.math_ops import lora_delta
++
++                q.add_(
++                    lora_delta(qr, *lora.wq_b, lora.scale, q.dtype).view_as(q)
++                )
+         else:
+             q = torch.empty((rows, 0, 512), dtype=qr.dtype, device=qr.device)
+         if not defer_q:
+@@ -2687,7 +2729,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         # The checkpoint tensors in place, no packing.
+         self.wo_a.o_lora_rank = rank
+         self._wo_projection_weights = TileLangWOProjection(
+-            self.wo_a, self.wo_b, groups=groups
++            self.wo_a, self.wo_b, groups=groups, lora=self._has_loop_wo
+         )
+         enable_sp = getattr(self._wo_projection_weights, "enable_sp", None)
+         if enable_sp is not None:
+@@ -2726,7 +2768,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                 then=then,
+             )
+         local = torch.empty((rows, hidden), dtype=torch.bfloat16, device=o.device)
+-        self._wo_projection_weights(o, local)
++        if self._loop_lora is None:
++            self._wo_projection_weights(o, local)
++        else:
++            self._wo_projection_weights(o, local, lora=self._loop_lora)
+         l2_prefetch.issue(self._l2pf_ffn, rows)
+         if get_tensor_model_parallel_world_size() > 1:
+             local = get_tp_group().all_reduce(local)
+diff --git a/vllm/models/deepseek_v4_1/ced.py b/vllm/models/deepseek_v4_1/ced.py
+index e67c557..ab6609d 100644
+--- a/vllm/models/deepseek_v4_1/ced.py
++++ b/vllm/models/deepseek_v4_1/ced.py
+@@ -4,6 +4,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from bisect import bisect_left
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Any
+@@ -24,6 +25,9 @@ KEEP_ALL = 2**31 - 1
+ 
+ def ced_decoder_start(hf_config: Any) -> int | None:
+     """Find the full-resolution KV source following the compressed encoder."""
++    # Recurrence needs every row in both passes, with independent SWA history.
++    if os.environ.get("DSV41_LOOP_DIR", "").strip():
++        return None
+     ratios = getattr(hf_config, "compress_ratios", ())
+     layers = getattr(hf_config, "num_hidden_layers", len(ratios))
+     for source in sorted(getattr(hf_config, "kv_source_layer_ids", ())):
+diff --git a/vllm/models/deepseek_v4_1/nvidia/model.py b/vllm/models/deepseek_v4_1/nvidia/model.py
+index 219ae43..6495166 100644
+--- a/vllm/models/deepseek_v4_1/nvidia/model.py
++++ b/vllm/models/deepseek_v4_1/nvidia/model.py
+@@ -600,7 +600,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         self.quant_config = quant_config
+         self.parallel_config = vllm_config.parallel_config
+         # Per-forward prefill sequence parallelism (0 = off); see sp_prefill.
+-        self.prefill_sp_min_rows = sp_prefill.resolve_min_rows(vllm_config)
++        self._loop = None
++        loop_requested = bool(os.environ.get("DSV41_LOOP_DIR", "").strip())
++        self.prefill_sp_min_rows = (
++            0 if loop_requested else sp_prefill.resolve_min_rows(vllm_config)
++        )
+         if vllm_config.parallel_config.use_ubatching:
+             raise ValueError(
+                 "V4.1 fixed native layer buffers require ubatching/DBO disabled"
+@@ -655,6 +659,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+             ),
+             prefix=f"{prefix}.layers",
+         )
++        if loop_requested:
++            from dsv41_loop.native import NativeLoop
++
++            self._loop = NativeLoop.configure(self, vllm_config)
+         # SP results stay unreduced for mHC to add (see sp_prefill).
+         self.prefill_sp_unreduced = (
+             bool(self.prefill_sp_min_rows) and sp_prefill.unreduced_enabled()
+@@ -962,6 +970,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         lookback_token_ids: torch.Tensor | None = None,
+         ced_indices: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        loop = self._loop
++        if loop is not None and (ced_indices is not None or self.aux_hidden_state_layers):
++            raise RuntimeError("dsv41_loop cannot run compacted or speculative steps")
+         sp = None
+         # With CED the encoder layers (before ced_decoder_start) still run on
+         # every row; the boundary gathers global KV latents and compact carries.
+@@ -1091,11 +1102,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+                 getattr(first_layer, "mhc", None), "supports_async_sinkhorn", False
+             )
+         )
++        layers = enumerate(
++            islice(self.layers, self.start_layer, self.end_layer), self.start_layer
++        )
++        loop_step = loop.step(self, positions.shape[0]) if loop is not None else None
++        if loop_step is not None:
++            layers = loop_step.layers()
+         with kernels.async_sinkhorn(use_async_sinkhorn):
+-            for idx, layer in enumerate(
+-                islice(self.layers, self.start_layer, self.end_layer),
+-                start=self.start_layer,
+-            ):
++            for idx, layer in layers:
+                 boundary_indices = ced_indices if idx == self.ced_decoder_start else None
+                 boundary_encoder_only = boundary_indices is not None and encoder_only
+                 if (
+@@ -1132,27 +1146,33 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+                         self.glp.step_rows(full_num_tokens), boundary_indices
+                     )
+                 carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
++                if loop_step is not None:
++                    carry = loop_step.enter(idx, layer, carry, kernels.wait_sinkhorn)
+                 hidden_states = pre_mix = post_mix = res_mix = residual = None
+-                hidden_states, residual, post_mix, res_mix, pre_mix = layer(
+-                    carry,
+-                    positions,
+-                    input_ids,
+-                    None,
+-                    None,
+-                    None,
+-                    None,
+-                    engram_hashes,
+-                    engram_mask,
+-                    ced_indices=boundary_indices,
+-                    sp_rows=sp,
+-                    ced_positions=ced_positions,
+-                    ced_input_ids=ced_input_ids,
+-                    aux_out=pending_aux_out,
+-                    glp=self.glp,
+-                    layer_idx=idx,
+-                    steer_rows=steer_rows,
+-                    encoder_only=boundary_encoder_only,
+-                )
++                try:
++                    hidden_states, residual, post_mix, res_mix, pre_mix = layer(
++                        carry,
++                        positions,
++                        input_ids,
++                        None,
++                        None,
++                        None,
++                        None,
++                        engram_hashes,
++                        engram_mask,
++                        ced_indices=boundary_indices,
++                        sp_rows=sp,
++                        ced_positions=ced_positions,
++                        ced_input_ids=ced_input_ids,
++                        aux_out=pending_aux_out,
++                        glp=self.glp,
++                        layer_idx=idx,
++                        steer_rows=steer_rows,
++                        encoder_only=boundary_encoder_only,
++                    )
++                finally:
++                    if loop_step is not None:
++                        loop_step.leave(layer)
+                 if getattr(layer, "engram", None) is not None:
+                     if self._pending_engram_stage is not None:
+                         stage_fn = self._pending_engram_stage
+@@ -1878,4 +1898,6 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
+                 module.setup_wo_projection()
+             if isinstance(module, Engram):
+                 module.process_weights_after_loading()
++        if self.model._loop is not None:
++            self.model._loop.bind(self.model)
+         self.model.finalize_expert_slot_cache()
+diff --git a/vllm/models/deepseek_v4_1/tilelang/activation.py b/vllm/models/deepseek_v4_1/tilelang/activation.py
+index ab4d1d8..39ece20 100644
+--- a/vllm/models/deepseek_v4_1/tilelang/activation.py
++++ b/vllm/models/deepseek_v4_1/tilelang/activation.py
+@@ -138,6 +138,7 @@ class SiluAndMulClampFP32(nn.Module):
+         self.limit = float(swiglu_limit)
+         self.width = width
+         self.mxfp8_output = mxfp8_output
++        self.loop_needs_bf16 = False
+ 
+     def declare_kernels(self) -> None:
+         """Declare the kernel of the owner's width, and keep it in ``_kernel``."""
+@@ -149,10 +150,13 @@ class SiluAndMulClampFP32(nn.Module):
+                 lambda: [prepare.call(swiglu_clamp_cast_kernel, width, limit)],
+                 bind=lambda: _cast_kernel(width, limit),
+             )
+-            return
++            if not self.loop_needs_bf16:
++                return
++        from .linear import _warm_casts
+         prepare.declare(
+             lambda: [prepare.call(swiglu_clamp_kernel, width, limit)],
+             bind=lambda: _kernel(width, limit),
++            warm=(lambda: _warm_casts(width)) if self.mxfp8_output else None,
+         )
+ 
+     def forward_mxfp8(self, gate_up: torch.Tensor):
+diff --git a/vllm/models/deepseek_v4_1/tilelang/wo.py b/vllm/models/deepseek_v4_1/tilelang/wo.py
+index 5394608..3eef4b4 100644
+--- a/vllm/models/deepseek_v4_1/tilelang/wo.py
++++ b/vllm/models/deepseek_v4_1/tilelang/wo.py
+@@ -18,8 +18,9 @@ FP8 weight tile exactly to BF16 and accumulates in FP32.
+ WO-B is the ordinary block-32 projection with MXFP8 activations (DeepSeek's E4M3 and
+ one UE8M0 scale per 32), as the reference's ``linear`` quantizes them. WO-A's last
+ kernel (the GEMM's epilogue, or the split-K reduce at decode) rounds ``a`` to BF16 and
+-applies that cast itself, so ``a`` never reaches memory in BF16: the bytes are those
+-of ``per_token_cast`` on the BF16 ``a``. The checkpoint tensors are read in place.
++applies that cast itself in the base path, so ``a`` never reaches memory in BF16.
++The LoRA path instead materializes BF16 ``a`` so it can adapt it before the cast
++and use that same value as the input to WO-B LoRA.
+ 
+ Under sequence-parallel prefill on encoder layers, each rank runs WO-A once on all
+ ``T`` rows into its native MXFP8 ``(xq, sf)`` buffers, exchanges those narrower
+@@ -29,6 +30,8 @@ rows, and then projects each peer rank's WO-B shard on the ``L`` local rows into
+ the rank-order FP32 sum identical to the full-row path.
+ """
+ 
++from typing import TYPE_CHECKING
++
+ import torch
+ from torch import nn
+ 
+@@ -39,17 +42,20 @@ from vllm.distributed import (
+ from vllm.v1.worker.workspace import current_preallocated_workspace
+ 
+ from .. import l2_prefetch
+-from . import prepare
++from . import pdl, prepare
+ from .gemm import (
++    SF_BLOCK,
+     SPLIT_FP8,
+     TILE_CONTIGUOUS_FP8,
+     TILE_WEIGHT_K,
+     fp8_prefill_config,
++    fp8w_bf16_gemm,
+     fp8w_bf16_gemm_cast,
+     fp8w_bf16_gemm_partials,
+     mxfp8_gemm,
+     pack_weight_tiles,
+     scale_words,
++    splitk_reduce,
+     splitk_reduce_cast,
+     unpack_weight_tiles,
+ )
+@@ -63,6 +69,9 @@ from .linear import (
+     _scratch,
+ )
+ 
++if TYPE_CHECKING:
++    from dsv41_loop.math_ops import LayerLoRA
++
+ # WO-A's W8A16 GEMM sums K in _WO_A_SHARDS shards at every row count, each from zero,
+ # added in shard order, so a row's bits do not depend on the path. A bucket either
+ # splits the shards over CTAs (FP32 partials, then splitk_reduce: the SMs a narrow grid
+@@ -124,10 +133,9 @@ class _Weight:
+         self.groups = groups
+         _block32_scale_words(self)
+ 
+-    def declare_kernels(self) -> None:
+-        """Declare the GEMMs; the caller hands them MXFP8 activations, so there is
+-        no per-token cast to prepare."""
+-        _declare_block32(self, self.groups, cast=False)
++    def declare_kernels(self, *, cast: bool = False) -> None:
++        """Declare the WO-B GEMMs and warm the separate cast if LoRA uses it."""
++        _declare_block32(self, self.groups, cast=cast)
+         # Verification steps stay on decode tiles to 128 rows: one 96-row tile to 96
+         # and one 128-row tile for 97..128 rows (WIDE_DECODE).
+         self.tilelang_decode_rows = 128
+@@ -179,12 +187,13 @@ class _GroupedBF16:
+             bucket: _wo_a_tile(bucket, groups, k) for bucket in _WO_A_TILES
+         }
+ 
+-    def _kernels(self) -> dict:
++    def _kernels(self, *, lora: bool) -> dict:
+         """Every kernel of WO-A, as calls: one per row bucket, and the split path's
+         reduce."""
+         n, k = self.weight.shape
+         groups = self.groups
+         kernels = {}
++        bf16_kernels = {}
+         for bucket, tile in self._tiles.items():
+             cfg = {**_WO_A_COMMON, **{m: v for m, v in tile.items() if m != "split"}}
+             kernels[bucket] = (
+@@ -206,19 +215,32 @@ class _GroupedBF16:
+                     **cfg,
+                 )
+             )
+-        return {
++            if lora and not tile["split"]:
++                bf16_kernels[bucket] = prepare.call(
++                    fp8w_bf16_gemm,
++                    n // groups,
++                    k,
++                    groups,
++                    shards=_WO_A_SHARDS,
++                    **cfg,
++                )
++        calls = {
+             "kernels": kernels,
+             "reduce": prepare.call(splitk_reduce_cast, n, _WO_A_SHARDS),
+         }
++        if lora:
++            calls["bf16_kernels"] = bf16_kernels
++            calls["bf16_reduce"] = prepare.call(splitk_reduce, n, _WO_A_SHARDS)
++        return calls
+ 
+-    def declare_kernels(self) -> None:
+-        """Declare WO-A's kernels, bound as ``kernels`` and ``reduce``."""
++    def declare_kernels(self, *, lora: bool = False) -> None:
++        """Declare the fused cast kernels and, for LoRA, the BF16 output variants."""
+         if self.groups == 0 or self.columns == 0:
+             from . import columns
+ 
+             prepare.declare(lambda: [prepare.call(columns.zero_packs_kernel)])
+             return
+-        kernels = self._kernels()
++        kernels = self._kernels(lora=lora)
+ 
+         def bind() -> None:
+             for name, kernel in _launch(kernels).items():
+@@ -246,6 +268,15 @@ class _GroupedBF16:
+         self.kernels[bucket](x, self.weight, self.tilelang_weight_sf, partials)
+         self.reduce(partials, xq, sf)
+ 
++    def bf16(self, x, out, partials) -> None:
++        """The same WO-A GEMM and shard order without the activation cast."""
++        bucket = self.bucket(x.shape[0])
++        if self._tiles[bucket]["split"]:
++            self.kernels[bucket](x, self.weight, self.tilelang_weight_sf, partials)
++            self.bf16_reduce(partials, out)
++        else:
++            self.bf16_kernels[bucket](x, self.weight, self.tilelang_weight_sf, out)
++
+ 
+ class TileLangWOProjection:
+     """WO-A and WO-B of one attention layer (built after loading; its layer declares
+@@ -258,6 +289,7 @@ class TileLangWOProjection:
+         *,
+         groups: int,
+         rank_width: int | None = None,
++        lora: bool = False,
+     ):
+         self.a = _GroupedBF16(wo_a, groups)
+         self.b = _Weight(wo_b, 1)
+@@ -273,6 +305,7 @@ class TileLangWOProjection:
+                 else int(getattr(wo_a, "o_lora_rank", 1024))
+             )
+         )
++        self._lora_enabled = lora
+         self.sp_rank_groups: tuple[int, ...] = ()
+         self.sp_shards: tuple[_Weight | _PeerWeight, ...] | None = None
+ 
+@@ -306,8 +339,8 @@ class TileLangWOProjection:
+ 
+     def declare_kernels(self) -> None:
+         """Declare WO-A's and WO-B's kernels, plus SP peer WO-B shards when enabled."""
+-        self.a.declare_kernels()
+-        self.b.declare_kernels()
++        self.a.declare_kernels(lora=self._lora_enabled)
++        self.b.declare_kernels(cast=self._lora_enabled)
+         if not self.sp_rank_groups:
+             return
+         from . import collectives, columns
+@@ -537,10 +570,16 @@ class TileLangWOProjection:
+             return parts
+         return collectives.rank_order_sum(list(parts.unbind(0)))
+ 
+-    def __call__(self, o: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+-        """Project WO-A's input ``o`` ([T, heads, head_dim] contiguous BF16, as the
+-        sparse MLA kernels store it) into ``out`` ([T, hidden] BF16)."""
+-        rows = o.shape[0]
++    def __call__(
++        self,
++        x: torch.Tensor,
++        out: torch.Tensor,
++        *,
++        lora: "LayerLoRA | None" = None,
++    ) -> torch.Tensor:
++        """Project inverse-rotated, act-quantized BF16 ``x`` into rank-local BF16
++        ``out``. LoRA weights must match the live local groups, in checkpoint order."""
++        rows = x.shape[0]
+         if not rows:
+             return out
+         if self.a.columns == 0:
+@@ -561,8 +600,39 @@ class TileLangWOProjection:
+         )
+         partials = views[0] if partial_specs else None
+         xq, sf = views[-2], views[-1]
+-        self.a(o.view(rows, -1), xq[:rows], sf[:rows], partials)
++        x = x.view(rows, -1)
++        if (
++            lora is None
++            or lora.scale == 0.0
++            or (lora.wo_a is None and lora.wo_b is None)
++        ):
++            self.a(x, xq[:rows], sf[:rows], partials)
++            _block32_gemm(self.b, xq, sf, out, rows)
++            return out
++
++        from dsv41_loop.math_ops import grouped_wo_a_lora_delta, lora_delta
++
++        # Keep the ordinary WO scratch layout; only the adapted path needs BF16 z.
++        z = torch.empty((rows, self.a.columns), dtype=torch.bfloat16, device=x.device)
++        self.a.bf16(x, z, partials)
++        if lora.wo_a is not None:
++            groups = self.a.groups
++            z.view(rows, groups, self.rank_width).add_(
++                grouped_wo_a_lora_delta(
++                    x.view(rows, groups, -1), *lora.wo_a, lora.scale, z.dtype
++                )
++            )
++        pdl.per_token_cast(
++            z,
++            "e4m3",
++            SF_BLOCK,
++            round_sf=True,
++            use_packed_ue8m0=True,
++            out=(xq[:rows], sf[:rows]),
++        )
+         _block32_gemm(self.b, xq, sf, out, rows)
++        if lora.wo_b is not None:
++            out[:rows].add_(lora_delta(z, *lora.wo_b, lora.scale, out.dtype))
+         return out
+ 
+ 
+diff --git a/vllm_loop/dsv41_loop/math_ops.py b/vllm_loop/dsv41_loop/math_ops.py
+index 398ec37..56ae78b 100644
+--- a/vllm_loop/dsv41_loop/math_ops.py
++++ b/vllm_loop/dsv41_loop/math_ops.py
+@@ -7,7 +7,7 @@ and `tools/loop_export_sushi.py` (`sushi-dsv41-loop-v1` & `exl3-mlx-dsv41-loop-v
+ from __future__ import annotations
+ 
+ import json
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -212,6 +212,7 @@ class LayerLoRA:
+     w1: tuple[torch.Tensor, torch.Tensor] | None = None
+     w3: tuple[torch.Tensor, torch.Tensor] | None = None
+     w2: tuple[torch.Tensor, torch.Tensor] | None = None
++    scale: float = 1.0
+ 
+     def has_shared_expert_lora(self) -> bool:
+         return any(x is not None for x in (self.w1, self.w3, self.w2))
+@@ -225,7 +226,8 @@ class LayerLoRA:
+                 pair[1].to(device=device, dtype=torch.float32).contiguous(),
+             )
+ 
+-        return LayerLoRA(
++        return replace(
++            self,
+             wq_a=mv(self.wq_a),
+             wq_b=mv(self.wq_b),
+             wkv=mv(self.wkv),
+diff --git a/vllm_loop/dsv41_loop/native.py b/vllm_loop/dsv41_loop/native.py
+new file mode 100644
+index 0000000..84a6a29
+--- /dev/null
++++ b/vllm_loop/dsv41_loop/native.py
+@@ -0,0 +1,238 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Recurrent depth for the SM12x TileLang model, without replacing its forward."""
++
++import logging
++from dataclasses import replace
++from itertools import chain
++
++from .math_ops import (
++    entry_apply,
++    loop_cd,
++    lora_delta,
++    pad_and_slice_column,
++    pad_and_slice_row,
++)
++from .plugin import LoopRuntimeConfig, load_loop_bundle
++
++logger = logging.getLogger(__name__)
++
++
++def shard_stem(raw, attn, shared_width, rank, world, scale, device):
++    """Use checkpoint group offsets, not the rank's post-trim group count."""
++    groups = attn.n_local_groups
++    width = attn.n_groups // world
++    first = rank * width
++    end = first + groups
++    heads_per_group = getattr(attn, "_heads_per_group", 0)
++    q_width = heads_per_group * attn.head_dim
++    out_width = attn.o_lora_rank
++
++    def column(pair, start, end):
++        return None if pair is None else (pair[0], pair[1][:, start:end])
++
++    def row(pair, start, end):
++        return None if pair is None else (pair[0][start:end], pair[1])
++
++    def shared_column(pair):
++        return None if pair is None else (
++            pair[0], pad_and_slice_column(pair[1], rank, world, shared_width)
++        )
++
++    def shared_row(pair):
++        return None if pair is None else (
++            pad_and_slice_row(pair[0], rank, world, shared_width), pair[1]
++        )
++
++    if not heads_per_group and groups:
++        q_width = attn.n_local_heads // groups * attn.head_dim
++    return replace(
++        raw,
++        wq_b=column(raw.wq_b, first * q_width, end * q_width),
++        wo_a=None if raw.wo_a is None else tuple(t[first:end] for t in raw.wo_a),
++        wo_b=row(raw.wo_b, first * out_width, end * out_width),
++        w1=shared_column(raw.w1),
++        w3=shared_column(raw.w3),
++        w2=shared_row(raw.w2),
++        scale=scale,
++    ).to(device)
++
++
++def install_shared_stem(shared):
++    from vllm.models.deepseek_v4_1 import kernels
++
++    forward = shared.forward
++    shared._loop_lora = None
++    produce_mxfp8 = getattr(shared.act_fn, "mxfp8_output", False)
++    if produce_mxfp8:
++        shared.act_fn.loop_needs_bf16 = True
++
++    def adapted_forward(x):
++        lora = shared._loop_lora
++        if lora is None:
++            return forward(x)
++        gate_up, _ = shared.gate_up_proj(x)
++        for dest, weights in zip(gate_up.chunk(2, dim=-1), (lora.w1, lora.w3)):
++            if weights is not None:
++                dest.add_(lora_delta(x, *weights, lora.scale, dest.dtype))
++        acts = shared.act_fn(gate_up)
++        acts_q = kernels.cast_mxfp8(acts) if produce_mxfp8 else None
++        with kernels.mxfp8_inputs(acts_q):
++            out, _ = shared.down_proj(acts)
++        if lora.w2 is not None:
++            out.add_(lora_delta(acts, *lora.w2, lora.scale, out.dtype))
++        return out
++
++    shared.forward = adapted_forward
++
++
++class NativeLoop:
++    def __init__(self, cfg, bundle):
++        self.cfg = cfg
++        self.bundle = bundle
++
++    @classmethod
++    def configure(cls, model, config):
++        cfg = LoopRuntimeConfig.from_env()
++        bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
++        if cfg.depth == 1 and not bundle.control:
++            return None
++        if not config.model_config.enforce_eager:
++            raise ValueError("dsv41_loop requires --enforce-eager")
++        if model.ced_decoder_start is not None:
++            raise ValueError("dsv41_loop requires full-row prefill without CED")
++        if config.speculative_config is not None or config.parallel_config.pipeline_parallel_size != 1:
++            raise ValueError("dsv41_loop requires a single pipeline stage without speculative decoding")
++        if not model.start_layer < bundle.core_start < bundle.core_end < model.end_layer:
++            raise ValueError("dsv41_loop needs prelude, core and coda in the same model")
++        if (bundle.hidden_size, bundle.hc_mult) != (model.config.hidden_size, model.hc_mult):
++            raise ValueError("dsv41_loop adapter does not match the model dimensions")
++        for idx in range(bundle.core_start, bundle.core_end):
++            layer = model.layers[idx]
++            if layer.attn.is_kv_source or layer.engram is not None:
++                raise ValueError("dsv41_loop core cannot rewrite shared KV or Engram state")
++            if layer.attn.candidate_source_layer >= bundle.core_start:
++                raise ValueError("dsv41_loop core requires candidate pages from the prelude")
++            layer.attn.register_loop_caches(cfg.depth)
++        for idx, raw in chain(bundle.core_lora.items(), bundle.coda_lora.items()):
++            layer = model.layers[idx]
++            layer.attn._has_loop_wo = not cfg.zero and (
++                raw.wo_a is not None or raw.wo_b is not None
++            )
++            if raw.has_shared_expert_lora() and not cfg.zero:
++                shared = layer.ffn.shared_experts
++                if shared is None or shared.down_proj.reduce_results:
++                    raise ValueError("dsv41_loop requires rank-local, unfused shared experts")
++                install_shared_stem(shared)
++        return cls(cfg, bundle)
++
++    def bind(self, model):
++        from vllm.distributed import (
++            get_tensor_model_parallel_rank,
++            get_tensor_model_parallel_world_size,
++        )
++
++        cfg, bundle = self.cfg, self.bundle
++        rank = get_tensor_model_parallel_rank()
++        world = get_tensor_model_parallel_world_size()
++        device = model.layers[bundle.core_start].attn_norm.weight.device
++        self.entries = {
++            p: (entry.anchor_only() if cfg.anchor_only else entry).to(device)
++            for p, entry in bundle.entries.items()
++        }
++        self.loras = {}
++        if not cfg.zero:
++            for idx, raw in chain(bundle.core_lora.items(), bundle.coda_lora.items()):
++                layer = model.layers[idx]
++                shared = layer.ffn.shared_experts
++                shared_width = (
++                    shared.gate_up_proj.output_size_per_partition // 2
++                    if shared is not None
++                    else 0
++                )
++                self.loras[idx] = shard_stem(
++                    raw, layer.attn, shared_width, rank, world, bundle.lora_scale, device
++                )
++        self.core_start, self.core_end = bundle.core_start, bundle.core_end
++        self.control, self.trained_passes = bundle.control, bundle.passes
++        # Release the CPU checkpoint once all rank-local weights are on device.
++        self.bundle = None
++        logger.info(
++            "dsv41_loop: bound TileLang weights on tp_rank=%d/%d depth=%d zero=%s core=[%d,%d)",
++            rank, world, cfg.depth, cfg.zero, self.core_start, self.core_end,
++        )
++
++    def step(self, model, rows):
++        return LoopStep(self, model, rows)
++
++
++class LoopStep:
++    def __init__(self, loop, model, rows):
++        self.loop, self.model, self.rows = loop, model, rows
++        self.pass_idx = 0
++        self.anchor = self.anchor_pre = self.first = self.previous = self.topk = None
++
++    def layers(self):
++        model, loop = self.model, self.loop
++        for idx in range(model.start_layer, loop.core_start):
++            yield idx, model.layers[idx]
++        for p in range(loop.cfg.depth):
++            self.pass_idx = p
++            for idx in range(loop.core_start, loop.core_end):
++                yield idx, model.layers[idx]
++        for idx in range(loop.core_end, model.end_layer):
++            yield idx, model.layers[idx]
++
++    def enter(self, idx, layer, carry, wait_sinkhorn):
++        loop, model, p = self.loop, self.model, self.pass_idx
++        if idx == loop.core_start or idx == loop.core_end:
++            residual, res_mix, post_mix, pre_mix, out = carry
++            if residual.is_cuda:
++                wait_sinkhorn(residual.device)
++            prev = loop.core_end - 1 if idx == loop.core_end or p else idx - 1
++            state = model.layers[prev].mhc.post(out, residual, post_mix, res_mix)
++            if idx == loop.core_end:
++                if loop.cfg.cd_omega and p:
++                    ref = self.first if loop.cfg.cd_ref == "first" else self.previous
++                    state = loop_cd(state, ref, loop.cfg.cd_omega)
++                self.anchor = self.anchor_pre = self.first = self.previous = self.topk = None
++            elif p == 0:
++                self.anchor, self.anchor_pre = state, pre_mix
++                if loop.cfg.depth > 1:
++                    state = state.clone()
++                    attn = layer.attn
++                    if attn.compress_ratio and not attn.is_index_source:
++                        self.topk = model.topk_indices_buffer[:self.rows].clone()
++            else:
++                if self.topk is not None:
++                    model.topk_indices_buffer[:self.rows].copy_(self.topk)
++                if loop.cfg.cd_omega:
++                    if p == 1 and loop.cfg.cd_ref == "first":
++                        self.first = state
++                    elif loop.cfg.cd_ref == "prev":
++                        self.previous = state
++                entry = loop.entries[min(p, loop.trained_passes - 1)]
++                if entry.is_zero:
++                    state = self.anchor.clone() if p + 1 < loop.cfg.depth else self.anchor
++                else:
++                    state = entry_apply(
++                        self.anchor, state, entry.gs, entry.gm, entry.a, entry.b,
++                        zero_short_circuit=False,
++                    )
++                pre_mix = self.anchor_pre
++            carry = [None, None, None, pre_mix, state]
++        if idx >= loop.core_start and (p or loop.control):
++            lora = loop.loras.get(idx)
++            layer.attn._loop_pass = p if idx < loop.core_end else 0
++            layer.attn._loop_lora = lora
++            if lora is not None and lora.has_shared_expert_lora():
++                layer.ffn.shared_experts._loop_lora = lora
++        return carry
++
++    @staticmethod
++    def leave(layer):
++        attn = layer.attn
++        lora = attn._loop_lora
++        if lora is not None and lora.has_shared_expert_lora():
++            layer.ffn.shared_experts._loop_lora = None
++        attn._loop_lora = None
++        attn._loop_pass = 0
+diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
+index eb39506..29d90dc 100644
+--- a/vllm_loop/dsv41_loop/plugin.py
++++ b/vllm_loop/dsv41_loop/plugin.py
+@@ -3,16 +3,15 @@
+ Activated automatically by vLLM in every engine & TP worker process via the
+ `vllm.general_plugins` entry point when `DSV41_LOOP_DIR` is set in the environment.
+ 
+-Required vLLM CLI flags when active (`DSV41_LOOP_DEPTH > 1` or `control=True`):
+-    --enforce-eager
+-    --no-swa-bounded-replay
++Active TileLang recurrence requires ``--enforce-eager``; the separate reference
++backend additionally requires ``--no-swa-bounded-replay``.
+ 
+ Environment variables:
+     DSV41_LOOP_DIR          Path to trainer ckpt (`ckpt/step-N` or `.../loop`)
+                             or sushi export dir (`export-N`). Empty = disabled.
+-    DSV41_LOOP_DEPTH        Total core passes T >= 1 (1 = stock base bitwise).
+-    DSV41_LOOP_ZERO         "1" to zero all entry gates and LoRA-B weights
+-                            (for bitwise T=2(zero) == T=1 identity verification).
++    DSV41_LOOP_DEPTH        Total core passes T >= 1 (1 = no recurrence).
++    DSV41_LOOP_ZERO         "1" to zero all entry gates and disable LoRA
++                            (for T=2(zero) vs T=1 parity checks).
+     DSV41_LOOP_CD_OMEGA     LoopCD-Hidden strength omega (default 0.0; 0.3 = on).
+     DSV41_LOOP_CD_REF       LoopCD reference pass: "prev" (default) or "first".
+     DSV41_LOOP_ANCHOR_ONLY  "1" to run `anchor_only_loop` (zero `gs` and `a[:D]`,
+@@ -640,6 +639,9 @@ def register() -> None:
+         return
+ 
+     _REGISTERED = True
++    if current_platform.is_device_capability_family(120):
++        # SM12x selects deepseek_v4_1, whose TileLang model owns recurrence.
++        return
+     bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
+     logger.info(
+         "dsv41_loop enabled: dir=%s depth=%d zero=%s cd_omega=%.3f cd_ref=%s "
+diff --git a/vllm_loop/tests/test_native_loop.py b/vllm_loop/tests/test_native_loop.py
+new file mode 100644
+index 0000000..1adec6a
+--- /dev/null
++++ b/vllm_loop/tests/test_native_loop.py
+@@ -0,0 +1,76 @@
++import unittest
++from types import SimpleNamespace
++
++import torch
++
++from dsv41_loop.math_ops import LayerLoRA, WorkspaceEntryWeights
++from dsv41_loop.native import LoopStep, shard_stem
++from dsv41_loop.plugin import LoopRuntimeConfig
++
++
++class NativeLoopTest(unittest.TestCase):
++    def test_tp3_projection_shards_cover_all_eight_checkpoint_groups(self):
++        width, out = 8, 2
++        q = torch.arange(8 * width).reshape(1, -1).float()
++        oa = torch.arange(8).reshape(8, 1, 1).float()
++        ob = torch.arange(8 * out).reshape(-1, 1).float()
++        raw = LayerLoRA(wq_b=(torch.ones(1, 1), q), wo_a=(oa, oa + 1), wo_b=(ob, q))
++        shards = []
++        for rank, groups in enumerate((3, 3, 2)):
++            attn = SimpleNamespace(
++                n_groups=9, n_local_groups=groups, n_local_heads=groups * width,
++                head_dim=1, o_lora_rank=out,
++            )
++            shards.append(shard_stem(raw, attn, 0, rank, 3, 2.0, torch.device('cpu')))
++        torch.testing.assert_close(shards[2].wq_b[1], q[:, 6 * width:])
++        torch.testing.assert_close(shards[2].wo_a[0], oa[6:])
++        torch.testing.assert_close(shards[2].wo_b[0], ob[6 * out:])
++        torch.testing.assert_close(torch.cat([s.wq_b[1] for s in shards], dim=1), q)
++        torch.testing.assert_close(torch.cat([s.wo_b[0] for s in shards]), ob)
++        self.assertEqual(shards[2].scale, 2.0)
++
++    def test_second_pass_reuses_anchor_but_not_swa_or_coda_weights(self):
++        cfg = LoopRuntimeConfig('adapter', 2, False, 0.0, 'prev', False)
++        entry = WorkspaceEntryWeights(
++            gs=torch.zeros(1, 2), gm=torch.ones(1, 2),
++            a=torch.tensor([[1.0], [0.0], [0.0], [0.0]]), b=torch.ones(1, 2),
++            is_zero=False,
++        )
++        core = LayerLoRA(wq_a=(torch.ones(1, 1), torch.ones(1, 1)))
++        coda = LayerLoRA(wkv=(torch.ones(1, 1), torch.ones(1, 1)))
++        loop = SimpleNamespace(
++            cfg=cfg, core_start=1, core_end=2, trained_passes=2,
++            control=False, loras={1: core, 2: coda}, entries={1: entry},
++        )
++        layers = [
++            SimpleNamespace(
++                attn=SimpleNamespace(
++                    _loop_pass=0, _loop_lora=None, compress_ratio=1,
++                    is_index_source=False,
++                ),
++                mhc=SimpleNamespace(post=lambda x, res, _post, _mix: x + res),
++            )
++            for _ in range(3)
++        ]
++        topk = torch.tensor([[7]])
++        model = SimpleNamespace(start_layer=0, end_layer=3, layers=layers, topk_indices_buffer=topk)
++        step = LoopStep(loop, model, 1)
++        seen = []
++        carry = [None, None, None, None, torch.ones(1, 1, 2)]
++        for idx, layer in step.layers():
++            carry = step.enter(idx, layer, carry, lambda _: None)
++            seen.append((idx, layer.attn._loop_pass, layer.attn._loop_lora, int(topk.item())))
++            h = carry[-1]
++            if idx == 1:
++                topk.fill_(44 + layer.attn._loop_pass)
++            if idx == 2:
++                torch.testing.assert_close(h, torch.full_like(h, 6.0))
++            carry = [h, None, None, idx, h]
++            step.leave(layer)
++        self.assertEqual(seen, [(0, 0, None, 7), (1, 0, None, 7), (1, 1, core, 7), (2, 0, coda, 45)])
++        self.assertEqual(layers[1].attn._loop_pass, 0)
++        self.assertIsNone(layers[2].attn._loop_lora)
++
++
++if __name__ == '__main__':
++    unittest.main()
