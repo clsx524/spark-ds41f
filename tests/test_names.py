@@ -1,7 +1,7 @@
 """Names before and after the rename to spark-ds41f (the release after spark-ds41f-1022).
 
 Images built before it carry ``local.spark3.*`` labels and serve as ``dsv41-karmic-kraken``;
-code reads either label prefix, guards recognise either container, and a start never runs
+code reads either label prefix, and a start never runs
 beside an engine serving under the other name."""
 
 from __future__ import annotations
@@ -95,18 +95,6 @@ class ServingContainerTest(unittest.TestCase):
         self.assertEqual(spark.serving_filters(self.OLD),
                          ["--filter", "name=^dsv41-karmic-kraken$", "--filter", "name=^spark-ds41f$",
                           "--filter", "name=^dsv41-"])
-
-    def test_a_build_refuses_either_service(self) -> None:
-        for running in ("spark-ds41f\n", "dsv41-karmic-kraken\n"):
-            for cluster in (self.OLD, self.NEW):
-                ps = subprocess.CompletedProcess([], 0, stdout=f"other\n{running}")
-                with self.subTest(running=running, profile=cluster["container"]["name"]), \
-                        mock.patch.object(spark.subprocess, "run", return_value=ps), \
-                        self.assertRaises(SystemExit):
-                    spark.require_idle_build_host(cluster)
-        with mock.patch.object(spark.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="x\n")):
-            spark.require_idle_build_host(self.NEW)
-
 
 def start_problems(cluster: dict, ps: str, image_labels: dict | None = None) -> list[str]:
     """A start's preflight on one node: ``ps`` is what ``docker ps`` lists (name, tab, profile)

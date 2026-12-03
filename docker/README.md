@@ -21,8 +21,8 @@ tagged `vllm-ds41f-kkref:*`, and their tags stay as built.
 bin/spark build prepare        # create or repair the build directory
 bin/spark build check          # verify it
 bin/spark build image          # print the build command
-bin/spark build image --apply  # build and smoke-test on an idle host
-bin/spark build smoke          # rerun the GPU import smoke
+bin/spark build image --apply  # build and load the image
+bin/spark build smoke          # run the GPU import smoke separately
 ```
 
 ## Build directory
@@ -240,31 +240,20 @@ the base image's layers still hold the files. Any other runtime is refused
 
 ## Resource policy on DGX Spark
 
-`build image --apply` runs only on an idle Spark:
+`build image --apply` holds a host lock against overlapping builds. It reserves
+four CPUs when sizing compile jobs, with two NVCC threads per job and at most
+ten jobs. Use `--max-compile-jobs N` to further cap vLLM, TileLang and NCCL
+compilation. This does not impose a memory limit on BuildKit.
 
-- It refuses while a DS4.1 container is running and holds a host lock against
-  overlapping builds.
-- It needs 64 GiB MemAvailable to start.
-- It picks compile jobs from memory and CPUs: 8 GiB per job, 24 GiB kept in
-  reserve, four CPUs reserved, two NVCC threads per job, at most ten jobs.
-- It samples MemAvailable every second and cancels the build below 24 GiB.
+Builds can run alongside a live service, but the kernel can OOM-kill either
+one if they exhaust unified memory. Use an idle build host when availability
+matters. After building, the command checks the image labels and records the
+image ID, compile job counts and elapsed time. `build smoke` separately tests
+GPU imports in a 16 GiB container.
 
-`build image --max-compile-jobs N` can lower the computed compilation parallelism
-for vLLM, TileLang and NCCL; it never raises the host-derived limit or relaxes
-the memory floor. With no option, the existing sizing and NCCL's four-job
-Dockerfile default stay unchanged. The receipt records the requested cap and
-effective job counts; with the option, its separate16GiB/no-extra-swap GPU smoke
-also has a CPU limit of at most two. This caps compiler jobs, not the Docker daemon's resources;
-an experiment that needs a hard compilation CPU/memory bound must also select
-and verify a resource-limited BuildKit worker.
-
-After the build it checks the tree labels, then imports the DS4.1 serving
-modules on the GPU in a 16 GiB container. It writes a receipt with the image
-ID, job count, elapsed time, and lowest MemAvailable.
-
-The default tag is `container.image` from the cluster configuration. The
-command refuses to overwrite an existing tag, so a node never silently holds a
-different image under the promoted name. Build once, then load the same image
+The default tag is `container.image` from the cluster configuration. A build
+replaces that tag in place; running containers keep their original image.
+Build once, then load the same image
 on every node and confirm every node reports the same ID ([docs/setup.md](../docs/setup.md#6-image)).
 Start the service only through `bin/spark cluster start`, with its startup and
 steady memory guards.

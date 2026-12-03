@@ -580,15 +580,13 @@ class TorchWheelsTest(unittest.TestCase):
 
 
 class BuildResourcePolicyTest(unittest.TestCase):
-    def test_cap_preserves_cpu_sizing_and_memory_floor(self) -> None:
-        with mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(24))):
-            self.assertEqual(spark.compile_jobs(64), 5)
-            self.assertEqual(spark.compile_jobs(64, 2), 2)
-            self.assertEqual(spark.compile_jobs(64, 20), 5)
-            with self.assertRaises(SystemExit):
-                spark.compile_jobs(63, 1)
-        with mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(6))):
-            self.assertEqual(spark.compile_jobs(96, 2), 1)
+    def test_cap_only_lowers_cpu_sizing(self) -> None:
+        with mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(24)), create=True):
+            self.assertEqual(spark.compile_jobs(), 10)
+            self.assertEqual(spark.compile_jobs(2), 2)
+            self.assertEqual(spark.compile_jobs(20), 10)
+        with mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(4)), create=True):
+            self.assertEqual(spark.compile_jobs(2), 1)
 
     def test_invalid_caps_fail_before_build_configuration_or_dispatch(self) -> None:
         import argparse
@@ -607,7 +605,7 @@ class BuildResourcePolicyTest(unittest.TestCase):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 spark.parser().parse_args(["build", "image", "--max-compile-jobs", value])
 
-    def test_actual_build_argv_receipt_and_smoke_bind_effective_cap(self) -> None:
+    def test_build_reuses_the_tag_without_running_gpu_smoke(self) -> None:
         import argparse
         import contextlib
         import io
@@ -631,24 +629,28 @@ class BuildResourcePolicyTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(spark, "BUILD_LOCK", lock_path))
             returns = {"configuration": (cluster, None, lock), "build_inputs": inputs,
                        "build_directory": directory, "read_json": {}, "arm_source_problems": [],
-                       "build_problems": [], "repository_dirty": "", "repository_revision": "b" * 40,
-                       "require_idle_build_host": None, "available_memory_gib": 96, "smoke_script": "pass"}
+                       "build_problems": [], "repository_dirty": "", "repository_revision": "b" * 40}
             for name, value in returns.items():
                 stack.enter_context(mock.patch.object(spark, name, return_value=value))
-            stack.enter_context(mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(24))))
-            stack.enter_context(mock.patch.object(spark, "image_labels", side_effect=[None, {"id": "sha256:" + "a" * 64, "labels": labels}]))
-            build = stack.enter_context(mock.patch.object(spark, "run_memory_guarded", return_value=90))
+            stack.enter_context(mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(24)), create=True))
+            old_image = {"id": "sha256:" + "c" * 64, "labels": {}}
+            new_image = {"id": "sha256:" + "a" * 64, "labels": labels}
+            inspect = stack.enter_context(mock.patch.object(spark, "image_labels", return_value=old_image))
+            build = stack.enter_context(mock.patch.object(
+                spark, "checked", side_effect=lambda *args: setattr(inspect, "return_value", new_image)
+            ))
             smoke = stack.enter_context(mock.patch.object(spark, "smoke_image"))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             self.assertEqual(spark.command_build_image(argparse.Namespace(cluster_config="named.json", tag="example:capped", apply=True, max_compile_jobs=2)), 0)
             argv = build.call_args.args[0]
+            self.assertEqual(argv[argv.index("--tag") + 1], "example:capped")
             for value in ("VLLM_COMPILE_JOBS=2", "TILELANG_COMPILE_JOBS=2", "NCCL_COMPILE_JOBS=2"):
                 self.assertIn(value, argv)
-            self.assertEqual(build.call_args.args[1], spark.BUILD_RESERVE_GIB)
-            self.assertEqual(smoke.call_args.kwargs["max_cpus"], 2)
+            smoke.assert_not_called()
             receipt = json.loads(next((directory / "images").glob("*.json")).read_text())
-            self.assertEqual({k: receipt[k] for k in ("compile_jobs", "max_compile_jobs", "nccl_compile_jobs", "smoke_cpu_limit")},
-                             {"compile_jobs": 2, "max_compile_jobs": 2, "nccl_compile_jobs": 2, "smoke_cpu_limit": 2})
+            self.assertEqual(receipt["image_id"], new_image["id"])
+            self.assertEqual({k: receipt[k] for k in ("compile_jobs", "max_compile_jobs", "nccl_compile_jobs")},
+                             {"compile_jobs": 2, "max_compile_jobs": 2, "nccl_compile_jobs": 2})
 
 
 

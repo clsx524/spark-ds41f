@@ -609,7 +609,7 @@ refused before a boot ([doctor](doctor.md#glp-steering-file)).
 
 ## 6. Image
 
-On one idle node (the build host), from a clean checkout of `main`:
+On the build host, from a clean checkout of `main`:
 
 ```sh
 bin/spark build prepare
@@ -619,10 +619,10 @@ bin/spark --cluster-config config/cluster.json build image --apply
 `build prepare` fetches the pinned vLLM, NCCL, CUTLASS, TileLang, TileKernels
 and sparknet sources plus the hash-locked CUDA `13.5.37` and wheel inputs,
 applies the patch series, and checks every result against the recorded trees.
-`build image --apply` refuses to run next to a
-live service, sizes its compile jobs to available memory, never overwrites
-an existing tag, and runs a GPU import smoke test. The first build takes
-longer because it builds TileLang and TileKernels. More detail is in
+`build image --apply` can replace an existing tag without restarting its
+containers. Builds and serving share memory; build on an idle host if serving
+must stay up. Run `bin/spark build smoke` separately for a GPU import test.
+The first build takes longer because it builds TileLang and TileKernels. More detail is in
 [docker/README.md](../docker/README.md).
 
 `cluster sync` (step 7) copies the image to the other nodes in your node map and checks that

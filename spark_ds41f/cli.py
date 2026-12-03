@@ -217,14 +217,14 @@ def parser() -> argparse.ArgumentParser:
     )
     build_image.add_argument(
         "--max-compile-jobs", type=positive_compile_jobs, metavar="N",
-        help="cap vLLM, TileLang and NCCL compile jobs without relaxing host memory or CPU sizing",
+        help="cap vLLM, TileLang and NCCL compile jobs",
     )
     build_image.add_argument(
-        "--apply", action="store_true", help="build under the memory guard"
+        "--apply", action="store_true", help="build and load the image",
     )
     build_image.set_defaults(func=command_build_image)
     build_smoke = build_commands.add_parser(
-        "smoke", help="GPU import smoke of a built image on an idle host"
+        "smoke", help="GPU import smoke of a built image"
     )
     build_smoke.add_argument(
         "--image", help="image to test (default: container.image from the cluster config)"
