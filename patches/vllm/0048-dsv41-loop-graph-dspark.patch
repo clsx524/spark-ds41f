@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clsx524 <clsx524@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:00:00 +0000
+Subject: [PATCH] Capture recurrent decode and verify DSpark drafts
+
+diff --git a/vllm/models/deepseek_v4_1/nvidia/model.py b/vllm/models/deepseek_v4_1/nvidia/model.py
+index 6495166..cd1f891 100644
+--- a/vllm/models/deepseek_v4_1/nvidia/model.py
++++ b/vllm/models/deepseek_v4_1/nvidia/model.py
+@@ -764,6 +764,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         )
+ 
+     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        if self._loop is not None:
++            self._loop.validate_aux_layers(layers)
+         super()._set_aux_hidden_state_layers(layers)
+         if self._graph_outputs is not None:
+             hidden = self._graph_outputs[0]
+@@ -971,8 +973,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         ced_indices: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
+         loop = self._loop
+-        if loop is not None and (ced_indices is not None or self.aux_hidden_state_layers):
+-            raise RuntimeError("dsv41_loop cannot run compacted or speculative steps")
++        if loop is not None and ced_indices is not None:
++            raise RuntimeError("dsv41_loop cannot run compacted prefill steps")
+         sp = None
+         # With CED the encoder layers (before ced_decoder_start) still run on
+         # every row; the boundary gathers global KV latents and compact carries.
+diff --git a/vllm_loop/dsv41_loop/native.py b/vllm_loop/dsv41_loop/native.py
+index 84a6a29..4179ac2 100644
+--- a/vllm_loop/dsv41_loop/native.py
++++ b/vllm_loop/dsv41_loop/native.py
+@@ -89,19 +89,37 @@ class NativeLoop:
+     def __init__(self, cfg, bundle):
+         self.cfg = cfg
+         self.bundle = bundle
++        self.core_start, self.core_end = bundle.core_start, bundle.core_end
++
++    def validate_aux_layers(self, layers):
++        # Tap L captures after layer L-1. Core taps can fire twice; core_end
++        # still observes the unsubstituted output of the last core layer.
++        if any(layer <= self.core_end for layer in layers):
++            raise ValueError("dsv41_loop requires draft hidden states from within the coda")
+ 
+     @classmethod
+     def configure(cls, model, config):
++        from vllm.config.compilation import CompilationMode, CUDAGraphMode
++
+         cfg = LoopRuntimeConfig.from_env()
+         bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
+         if cfg.depth == 1 and not bundle.control:
+             return None
+-        if not config.model_config.enforce_eager:
+-            raise ValueError("dsv41_loop requires --enforce-eager")
++        compilation = config.compilation_config
++        # Full decode graphs capture the entire fixed pass schedule, including
++        # each pass's cache and adapter addresses, without tracing Python state.
++        if compilation.mode != CompilationMode.NONE or compilation.cudagraph_mode not in (
++            CUDAGraphMode.NONE,
++            CUDAGraphMode.FULL_DECODE_ONLY,
++        ):
++            raise ValueError("dsv41_loop requires eager or uncompiled full decode graphs")
+         if model.ced_decoder_start is not None:
+             raise ValueError("dsv41_loop requires full-row prefill without CED")
+-        if config.speculative_config is not None or config.parallel_config.pipeline_parallel_size != 1:
+-            raise ValueError("dsv41_loop requires a single pipeline stage without speculative decoding")
++        if config.parallel_config.pipeline_parallel_size != 1:
++            raise ValueError("dsv41_loop requires a single pipeline stage")
++        spec = config.speculative_config
++        if spec is not None and not spec.use_dspark():
++            raise ValueError("dsv41_loop only supports DSpark speculative decoding")
+         if not model.start_layer < bundle.core_start < bundle.core_end < model.end_layer:
+             raise ValueError("dsv41_loop needs prelude, core and coda in the same model")
+         if (bundle.hidden_size, bundle.hc_mult) != (model.config.hidden_size, model.hc_mult):
+@@ -152,7 +170,6 @@ class NativeLoop:
+                 self.loras[idx] = shard_stem(
+                     raw, layer.attn, shared_width, rank, world, bundle.lora_scale, device
+                 )
+-        self.core_start, self.core_end = bundle.core_start, bundle.core_end
+         self.control, self.trained_passes = bundle.control, bundle.passes
+         # Release the CPU checkpoint once all rank-local weights are on device.
+         self.bundle = None
+diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
+index 29d90dc..26af682 100644
+--- a/vllm_loop/dsv41_loop/plugin.py
++++ b/vllm_loop/dsv41_loop/plugin.py
+@@ -3,8 +3,8 @@
+ Activated automatically by vLLM in every engine & TP worker process via the
+ `vllm.general_plugins` entry point when `DSV41_LOOP_DIR` is set in the environment.
+ 
+-Active TileLang recurrence requires ``--enforce-eager``; the separate reference
+-backend additionally requires ``--no-swa-bounded-replay``.
++TileLang recurrence supports eager and uncompiled full decode graphs.
++The separate reference backend requires eager and ``--no-swa-bounded-replay``.
+ 
+ Environment variables:
+     DSV41_LOOP_DIR          Path to trainer ckpt (`ckpt/step-N` or `.../loop`)
+diff --git a/vllm_loop/tests/test_native_loop.py b/vllm_loop/tests/test_native_loop.py
+index 1adec6a..9935aab 100644
+--- a/vllm_loop/tests/test_native_loop.py
++++ b/vllm_loop/tests/test_native_loop.py
+@@ -4,7 +4,7 @@ from types import SimpleNamespace
+ import torch
+ 
+ from dsv41_loop.math_ops import LayerLoRA, WorkspaceEntryWeights
+-from dsv41_loop.native import LoopStep, shard_stem
++from dsv41_loop.native import LoopStep, NativeLoop, shard_stem
+ from dsv41_loop.plugin import LoopRuntimeConfig
+ 
+ 
+@@ -29,6 +29,13 @@ class NativeLoopTest(unittest.TestCase):
+         torch.testing.assert_close(torch.cat([s.wo_b[0] for s in shards]), ob)
+         self.assertEqual(shards[2].scale, 2.0)
+ 
++    def test_dspark_taps_must_observe_the_coda_not_the_repeated_core(self):
++        loop = NativeLoop(None, SimpleNamespace(core_start=24, core_end=36))
++        loop.validate_aux_layers((37, 38, 39))
++        for tap in (24, 25, 36):
++            with self.subTest(tap=tap), self.assertRaisesRegex(ValueError, "coda"):
++                loop.validate_aux_layers((tap, 37, 39))
++
+     def test_second_pass_reuses_anchor_but_not_swa_or_coda_weights(self):
+         cfg = LoopRuntimeConfig('adapter', 2, False, 0.0, 'prev', False)
+         entry = WorkspaceEntryWeights(
+@@ -71,6 +78,56 @@ class NativeLoopTest(unittest.TestCase):
+         self.assertEqual(layers[1].attn._loop_pass, 0)
+         self.assertIsNone(layers[2].attn._loop_lora)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA graph capture")
++    def test_decode_graph_replays_with_live_slots_and_distinct_pass_pages(self):
++        device = torch.device("cuda")
++        loop = SimpleNamespace(
++            cfg=LoopRuntimeConfig("adapter", 2, True, 0.0, "prev", False),
++            core_start=1, core_end=2, trained_passes=2, control=False, loras={},
++            entries={1: SimpleNamespace(is_zero=True)},
++        )
++        pages = torch.zeros(2, 16, device=device)
++        layers = [
++            SimpleNamespace(
++                attn=SimpleNamespace(
++                    _loop_pass=0, _loop_lora=None, compress_ratio=1,
++                    is_index_source=True,
++                ),
++                mhc=SimpleNamespace(post=lambda x, res, _post, _mix: x + res),
++            )
++            for _ in range(3)
++        ]
++        model = SimpleNamespace(start_layer=0, end_layer=3, layers=layers)
++        slots = torch.tensor([2, 3], device=device)
++        new_slots = torch.tensor([7, 9], device=device)
++        token_values = torch.ones(2, device=device)
++
++        def decode():
++            carry = [None, None, None, None, token_values]
++            step = LoopStep(loop, model, 2)
++            for idx, layer in step.layers():
++                carry = step.enter(idx, layer, carry, lambda _: None)
++                value = carry[-1]
++                if idx == 1:
++                    p = layer.attn._loop_pass
++                    pages[p].index_copy_(0, slots, value + (p + 1))
++                carry = [value, None, None, None, value]
++                step.leave(layer)
++
++        decode()
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            decode()
++        slots.copy_(new_slots)
++        token_values.fill_(5)
++        graph.replay()
++        torch.testing.assert_close(
++            pages[:, [2, 3]], torch.tensor([[3., 3.], [4., 4.]], device=device)
++        )
++        torch.testing.assert_close(
++            pages[:, new_slots], torch.tensor([[11., 11.], [12., 12.]], device=device)
++        )
++
+ 
+ if __name__ == '__main__':
+     unittest.main()
