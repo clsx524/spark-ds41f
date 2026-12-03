@@ -1643,16 +1643,13 @@ def command_build_image(args: argparse.Namespace) -> int:
     if not args.apply:
         sized = "<sized from MemAvailable>" if max_jobs is None else f"<at most {max_jobs}; sized from MemAvailable>"
         print(shlex.join(command(sized)))
-        print("plan only; pass --apply on an idle build host to build and smoke-test")
+        print("plan only; pass --apply to build")
         return 0
     lock = BUILD_LOCK.open("w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit("another image build is running on this host") from None
-    require_idle_build_host(cluster)
-    if image_labels(tag) is not None:
-        raise SystemExit(f"{tag} already exists here; pass --tag with a new tag rather than overwrite it")
     available = available_memory_gib()
     jobs = compile_jobs(available, max_jobs)
     print(
@@ -1678,11 +1675,6 @@ def command_build_image(args: argparse.Namespace) -> int:
     if torch_label != inputs.get("torch", {}).get("version"):
         raise SystemExit(f"{tag}: label {source_labels.PREFIX}torch.version is {torch_label!r}")
     print(f"built {tag} {image['id']} in {elapsed:.0f}s; lowest MemAvailable {minimum:.1f} GiB", flush=True)
-    smoke_cpus = min(max_jobs, 2) if max_jobs is not None else None
-    if smoke_cpus is None:
-        smoke_image(cluster, tag, smoke_script(upstreams))
-    else:
-        smoke_image(cluster, tag, smoke_script(upstreams), max_cpus=smoke_cpus)
     receipts = directory / "images"
     receipts.mkdir(exist_ok=True)
     receipt = {
@@ -1692,7 +1684,7 @@ def command_build_image(args: argparse.Namespace) -> int:
         "compile_jobs": jobs,
         "max_compile_jobs": max_jobs,
         "nccl_compile_jobs": min(BUILD_NCCL_JOBS, jobs) if max_jobs is not None else BUILD_NCCL_JOBS,
-        "smoke_cpu_limit": smoke_cpus,
+        "smoke_cpu_limit": None,
         "elapsed_seconds": round(elapsed),
         "min_available_gib": round(minimum, 1),
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

@@ -210,7 +210,7 @@ def parser() -> argparse.ArgumentParser:
     build_check = build_commands.add_parser("check", help="verify the prepared build directory")
     build_check.set_defaults(func=command_build_check)
     build_image = build_commands.add_parser(
-        "image", help="plan, or build and smoke-test, the image on an idle host"
+        "image", help="plan or build the image; run `build smoke` separately"
     )
     build_image.add_argument(
         "--tag", help="image tag (default: container.image from the cluster config)"
@@ -220,7 +220,7 @@ def parser() -> argparse.ArgumentParser:
         help="cap vLLM, TileLang and NCCL compile jobs without relaxing host memory or CPU sizing",
     )
     build_image.add_argument(
-        "--apply", action="store_true", help="build under the memory guard, then run the GPU smoke"
+        "--apply", action="store_true", help="build under the memory guard"
     )
     build_image.set_defaults(func=command_build_image)
     build_smoke = build_commands.add_parser(
