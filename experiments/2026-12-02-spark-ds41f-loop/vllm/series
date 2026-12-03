@@ -3,3 +3,4 @@ include ../../2026-10-26-spark-ds41f-candidate/candidate-74/vllm/series
 ../../../patches/vllm/0046-dsv41-loop-model-seam.patch
 ../../../patches/vllm/0047-dsv41-loop-tilelang.patch
 ../../../patches/vllm/0048-dsv41-loop-graph-dspark.patch
+../../../patches/vllm/0049-dsv41-loop-asymmetric-prefill.patch

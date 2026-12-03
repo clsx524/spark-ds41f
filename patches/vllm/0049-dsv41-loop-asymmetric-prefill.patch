@@ -1,0 +1,1071 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: clsx524 <clsx524@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:00:00 +0000
+Subject: [PATCH] Separate deep prompt prefill from shallow decode
+
+diff --git a/tests/models/test_deepseek_v4_1_l2_schedule.py b/tests/models/test_deepseek_v4_1_l2_schedule.py
+index a11f9f1..22274e0 100644
+--- a/tests/models/test_deepseek_v4_1_l2_schedule.py
++++ b/tests/models/test_deepseek_v4_1_l2_schedule.py
+@@ -11,7 +11,7 @@ import torch
+ from vllm.models.deepseek_v4_1 import l2_prefetch
+ from vllm.models.deepseek_v4_1.attention import DeepseekV4Attention
+ from vllm.models.deepseek_v4_1.common import engram as engram_module
+-from vllm.models.deepseek_v4_1.nvidia.model import DeepseekV4DecoderLayer
++from vllm.models.deepseek_v4_1.nvidia.model import DeepseekV4DecoderLayer, DeepseekV4Model
+ 
+ 
+ @pytest.fixture
+@@ -180,6 +180,35 @@ def test_engram_layer_moves_next_after_its_projection(segments, issued):
+     assert not rest and plan[-2:] == ("indexer.wq_b", "indexer.weights_proj")
+ 
+ 
++def test_last_core_layer_prefetches_loop_entry_only_on_the_back_edge(
++    monkeypatch, segments, issued,
++):
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
++    monkeypatch.setattr(l2_prefetch, "warmup", lambda: True)
++    layers = [_layer(), _layer(indexer=True), _layer(), _layer()]
++    for layer in layers:
++        layer.build_l2_prefetch = (
++            lambda nxt, layer=layer: DeepseekV4DecoderLayer.build_l2_prefetch(layer, nxt)
++        )
++    model = SimpleNamespace(
++        layers=layers,
++        start_layer=0,
++        end_layer=4,
++        _loop=SimpleNamespace(core_start=1, core_end=3, cfg=SimpleNamespace(depth=2)),
++    )
++    DeepseekV4Model._build_l2_prefetch(model)
++    end = layers[2]
++    hook = end.ffn.experts._l2_prefetch_pre_reduce_hook
++    end.attn._l2pf_loop_back = True
++    hook(6)
++    end.attn._l2pf_loop_back = False
++    hook(6)
++    (back, back_rows), (coda, coda_rows) = issued
++    assert back[-2:] == ("indexer.wq_b", "indexer.weights_proj")
++    assert coda[-2:] == ("wqa_wkv", "wq_b")
++    assert back_rows == coda_rows == 6
++
++
+ def test_decode_shared_experts_launch_after_router_gate():
+     from contextlib import nullcontext
+ 
+diff --git a/tests/models/test_deepseek_v4_1_sp_prefill.py b/tests/models/test_deepseek_v4_1_sp_prefill.py
+index c0b792d..c583a5f 100644
+--- a/tests/models/test_deepseek_v4_1_sp_prefill.py
++++ b/tests/models/test_deepseek_v4_1_sp_prefill.py
+@@ -951,6 +951,7 @@ def test_model_forward_matches_full_rows(monkeypatch, num_tokens, use_embeds):
+ 
+     def run(min_rows, local_rows):
+         target = SimpleNamespace(
++            _loop=None,
+             embed_input_ids=lambda input_ids: table[input_ids],
+             embed_tokens=_Embedding(table, world),
+             prefill_sp_min_rows=min_rows,
+@@ -1049,6 +1050,7 @@ def test_model_forward_sp_sink_columns_with_rank_order_parts(monkeypatch):
+         layers[-1].mhc.post_collapse_norm = post_collapse_norm
+         sink = torch.zeros((16, 4), dtype=torch.float32)
+         target = SimpleNamespace(
++            _loop=None,
+             embed_input_ids=lambda input_ids: table[input_ids],
+             embed_tokens=_Embedding(table, world),
+             prefill_sp_min_rows=4,
+diff --git a/tests/v1/worker/test_gpu_warmup_blocks.py b/tests/v1/worker/test_gpu_warmup_blocks.py
+index bf4a8ab..9eb3118 100644
+--- a/tests/v1/worker/test_gpu_warmup_blocks.py
++++ b/tests/v1/worker/test_gpu_warmup_blocks.py
+@@ -94,6 +94,7 @@ def _make_runner(
+         decode_query_len=num_spec_steps + 1,
+         uniform_decode_query_len=num_spec_steps + 1,
+         is_pooling_model=False,
++        loop_asymmetric=False,
+         is_encoder_decoder=False,
+         is_last_pp_rank=True,
+         device=torch.device(current_platform.device_type),
+diff --git a/tests/v1/worker/test_mixed_warmup_gate.py b/tests/v1/worker/test_mixed_warmup_gate.py
+index c62ea94..a02afa5 100644
+--- a/tests/v1/worker/test_mixed_warmup_gate.py
++++ b/tests/v1/worker/test_mixed_warmup_gate.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Tests for the max_num_reqs gate on the V2 mixed prefill+decode warmup."""
++"""Tests for gating V2 mixed prefill+decode warmup."""
+ 
+ from types import SimpleNamespace
+ 
+@@ -14,11 +14,14 @@ def _fail(*args, **kwargs):
+     raise AssertionError("worker callback must not run when warmup is skipped")
+ 
+ 
+-@pytest.mark.parametrize("max_num_reqs", [1, 0])
+-def test_mixed_warmup_skipped_for_single_seq(max_num_reqs):
+-    """A mixed prefill+decode step needs >=2 requests; with max_num_reqs < 2
+-    the warmup must be skipped without touching the worker callbacks."""
+-    runner = SimpleNamespace(is_pooling_model=False, max_num_reqs=max_num_reqs)
++@pytest.mark.parametrize(
++    ("max_num_reqs", "loop_asymmetric"), [(1, False), (0, False), (2, True)]
++)
++def test_mixed_warmup_skipped_for_homogeneous_work(max_num_reqs, loop_asymmetric):
++    """A mixed step requires two slots and a single depth across phases."""
++    runner = SimpleNamespace(
++        is_pooling_model=False, max_num_reqs=max_num_reqs, loop_asymmetric=loop_asymmetric
++    )
+ 
+     assert (
+         run_mixed_prefill_decode_warmup(
+diff --git a/vllm/models/deepseek_v4_1/nvidia/model.py b/vllm/models/deepseek_v4_1/nvidia/model.py
+index cd1f891..beec288 100644
+--- a/vllm/models/deepseek_v4_1/nvidia/model.py
++++ b/vllm/models/deepseek_v4_1/nvidia/model.py
+@@ -962,6 +962,30 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+     def _build_l2_prefetch(self) -> None:
+         layers = list(islice(self.layers, self.start_layer, self.end_layer))
+         self._l2pf_ready = build_l2_prefetch_plans(layers, self.start_layer)
++        loop = self._loop
++        if not self._l2pf_ready or loop is None or loop.cfg.depth == 1:
++            return
++
++        # The core start has no Engram, so the prelude's last layer already
++        # has its NEXT plan. Reuse it for the back edge without another table.
++        entry = self.layers[loop.core_start - 1]
++        end = self.layers[loop.core_end - 1]
++        hook_name = "_l2_prefetch_pre_reduce_hook"
++        loop_back = getattr(entry.ffn.experts, hook_name, None)
++        coda = getattr(end.ffn.experts, hook_name, None)
++        if loop_back is None and coda is None:
++            return
++
++        attn = end.attn
++        attn._l2pf_loop_back = False
++
++        def prefetch_next(num_tokens: int) -> None:
++            # Capture records the plan selected for this visit.
++            hook = loop_back if attn._l2pf_loop_back else coda
++            if hook is not None:
++                hook(num_tokens)
++
++        object.__setattr__(end.ffn.experts, hook_name, prefetch_next)
+ 
+     def forward(
+         self,
+@@ -971,6 +995,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         inputs_embeds: torch.Tensor | None = None,
+         lookback_token_ids: torch.Tensor | None = None,
+         ced_indices: torch.Tensor | None = None,
++        *,
++        loop_prefill: bool | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
+         loop = self._loop
+         if loop is not None and ced_indices is not None:
+@@ -1107,7 +1133,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+         layers = enumerate(
+             islice(self.layers, self.start_layer, self.end_layer), self.start_layer
+         )
+-        loop_step = loop.step(self, positions.shape[0]) if loop is not None else None
++        loop_step = (
++            loop.step(self, positions.shape[0], is_prefill=loop_prefill)
++            if loop is not None
++            else None
++        )
+         if loop_step is not None:
+             layers = loop_step.layers()
+         with kernels.async_sinkhorn(use_async_sinkhorn):
+@@ -1150,6 +1180,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+                 carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
+                 if loop_step is not None:
+                     carry = loop_step.enter(idx, layer, carry, kernels.wait_sinkhorn)
++                    if l2_prefetch.ENABLED and idx == loop.core_end - 1:
++                        layer.attn._l2pf_loop_back = (
++                            loop_step.pass_idx + 1 < loop_step.depth
++                        )
+                 hidden_states = pre_mix = post_mix = res_mix = residual = None
+                 try:
+                     hidden_states, residual, post_mix, res_mix, pre_mix = layer(
+@@ -1865,6 +1899,8 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
+         inputs_embeds: torch.Tensor | None = None,
+         lookback_token_ids: torch.Tensor | None = None,
+         ced_indices: torch.Tensor | None = None,
++        *,
++        loop_prefill: bool | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
+         hidden_states = self.model(
+             input_ids,
+@@ -1873,6 +1909,7 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
+             inputs_embeds,
+             lookback_token_ids=lookback_token_ids,
+             ced_indices=ced_indices,
++            loop_prefill=loop_prefill,
+         )
+         return hidden_states
+ 
+diff --git a/vllm/models/deepseek_v4_1/nvidia/model_state.py b/vllm/models/deepseek_v4_1/nvidia/model_state.py
+index cd05fe7..4769b4b 100644
+--- a/vllm/models/deepseek_v4_1/nvidia/model_state.py
++++ b/vllm/models/deepseek_v4_1/nvidia/model_state.py
+@@ -19,6 +19,7 @@ from vllm.models.deepseek_v4_1.ced import (
+ from vllm.models.deepseek_v4_1.sparse_mla import DeepseekV41Metadata
+ from vllm.models.deepseek_v4_1.tilelang import ced as ced_kernels
+ from vllm.v1.core.sched.output import NewRequestData
++from vllm.v1.core.sched.utils import is_dsv41_loop_asymmetric
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+@@ -55,6 +56,7 @@ class DeepseekV41ModelState(DefaultModelState):
+         device: torch.device,
+     ):
+         super().__init__(vllm_config, model, encoder_cache, device)
++        self.loop_asymmetric = is_dsv41_loop_asymmetric(self.model_config)
+         self.ced_state: CEDState | None = None
+         self._ced_prompt_logprobs: set[str] = set()
+         self._ced_prefix_start: dict[str, int] = {}
+@@ -307,6 +309,13 @@ class DeepseekV41ModelState(DefaultModelState):
+             and not any(req in self._ced_recovery_prompt_end for req in req_ids)
+         )
+ 
++    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
++        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
++        if self.loop_asymmetric:
++            # Asymmetric loop graphs always specialize to shallow decode.
++            model_inputs["loop_prefill"] = False
++        return model_inputs
++
+     def finalize_cudagraph_inputs(self, model_inputs, cg_mode):
+         if cg_mode == CUDAGraphMode.PIECEWISE:
+             # prepare_attn stages CED after prepare_dummy_inputs. Capture the
+diff --git a/vllm/models/deepseek_v4_1/nvidia/vl_model.py b/vllm/models/deepseek_v4_1/nvidia/vl_model.py
+index 2ebb7c0..645db77 100644
+--- a/vllm/models/deepseek_v4_1/nvidia/vl_model.py
++++ b/vllm/models/deepseek_v4_1/nvidia/vl_model.py
+@@ -311,6 +311,8 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
+         inputs_embeds: torch.Tensor | None = None,
+         lookback_token_ids: torch.Tensor | None = None,
+         ced_indices: torch.Tensor | None = None,
++        *,
++        loop_prefill: bool | None = None,
+         **kwargs,
+     ) -> torch.Tensor:
+         return self.language_model(
+@@ -320,6 +322,7 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
+             inputs_embeds,
+             lookback_token_ids=lookback_token_ids,
+             ced_indices=ced_indices,
++            loop_prefill=loop_prefill,
+         )
+ 
+     def checkpoint_file_weight_filter(self, name: str) -> bool:
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 3c9be40..3ac5fda 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -501,6 +501,8 @@ class SchedulerOutput:
+     scheduled_encoder_input_stats: ScheduledEncoderInputStats | None = None
+     # This batch samples saved final hidden states without a target forward.
+     boundary_logits_only: bool = False
++    # Original prompt rows for an asymmetric loop. Completion replay is shallow.
++    loop_prefill: bool = False
+ 
+     # Request IDs that are preempted in this step.
+     # Only used for v2 model runner.
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 6e5c5f5..e32e59b 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -69,8 +69,10 @@ from vllm.v1.core.sched.request_queue import (
+     create_request_queue,
+ )
+ from vllm.v1.core.sched.utils import (
++    DSV41_LOOP_STREAMING_INPUT_ERROR,
+     FORCED_REASONING_END_GRACE,
+     check_stop,
++    is_dsv41_loop_asymmetric,
+     remove_all,
+     stops_on_next_token,
+ )
+@@ -200,6 +202,8 @@ class Scheduler(SchedulerInterface):
+         self.kv_cache_config = kv_cache_config
+         self.kv_events_config = vllm_config.kv_events_config
+         self.parallel_config = vllm_config.parallel_config
++        self.loop_asymmetric = is_dsv41_loop_asymmetric(vllm_config.model_config)
++        self._last_loop_prefill = False
+         self.log_stats = log_stats
+         self.observability_config = vllm_config.observability_config
+         self.spec_decode_metrics_level = (
+@@ -1345,6 +1349,7 @@ class Scheduler(SchedulerInterface):
+         )
+         first_decode_due = (
+             self.prefill_yield
++            and not self.loop_asymmetric
+             and self.sink_rejection
+             and any(r.request_id in self._first_decode_due for r in self.running)
+         )
+@@ -1422,9 +1427,49 @@ class Scheduler(SchedulerInterface):
+             compute_contention = has_eligible_decode and has_prefill_candidate
+             compute_contention_started = compute_contention and not prior_contention
+ 
++        legacy_defer_prefills = (
++            throttle_prefills and not self.prefill_capacity_bound
++        ) and has_eligible_decode
++        adaptive_defer_prefills = (
++            selected_compute_class == "decode" and compute_contention
++        )
++        defer_prefills = legacy_defer_prefills or adaptive_defer_prefills
++
++        loop_prefill: bool | None = None
++        has_loop_prefill = False
++        if self.loop_asymmetric:
++            # A resumed request initially recomputes its original prompt, then
++            # replays its generated tokens at decode depth. is_prefill_chunk
++            # continues to govern sampling and draft accounting for both.
++            has_loop_prefill = admission_open and bool(
++                self.waiting or self.skipped_waiting
++            )
++            has_loop_decode = False
++            for request in self.running:
++                if request.num_computed_tokens < request.num_prompt_tokens:
++                    has_loop_prefill = True
++                else:
++                    has_loop_decode = True
++                if has_loop_prefill and has_loop_decode:
++                    break
++            if has_loop_prefill and has_loop_decode and compute_contention:
++                assert selected_compute_class is not None
++                loop_prefill = selected_compute_class == "prefill"
++            else:
++                # Alternate when both phases have work so a waiting prompt
++                # can use the next prefill step even on a busy decode stream.
++                loop_prefill = has_loop_prefill and (
++                    not has_loop_decode or not self._last_loop_prefill
++                )
++            # The phase gate already controls which work can run this turn.
++            defer_prefills = False
++
++        unrestricted_token_budget = token_budget
++        unrestricted_input_budget = input_budget
+         if (
+             selected_compute_class == "prefill"
+             and compute_contention
++            and loop_prefill is not False
+             and self.prefill_fairness_max_tokens is not None
+         ):
+             token_budget = min(token_budget, self.prefill_fairness_max_tokens)
+@@ -1433,14 +1478,6 @@ class Scheduler(SchedulerInterface):
+                 self.prefill_fairness_max_tokens + draft_slots,
+             )
+ 
+-        legacy_defer_prefills = (
+-            throttle_prefills and not self.prefill_capacity_bound
+-        ) and has_eligible_decode
+-        adaptive_defer_prefills = (
+-            selected_compute_class == "decode" and compute_contention
+-        )
+-        defer_prefills = legacy_defer_prefills or adaptive_defer_prefills
+-
+         needs_multiple_running_passes = (
+             self.compute_share_controller is not None
+             or prefill_interleave_step is not None
+@@ -1493,6 +1530,11 @@ class Scheduler(SchedulerInterface):
+             req_index = 0
+             while req_index < len(self.running) and token_budget > 0:
+                 request = self.running[req_index]
++                if loop_prefill is not None and (
++                    request.num_computed_tokens < request.num_prompt_tokens
++                ) != loop_prefill:
++                    req_index += 1
++                    continue
+                 if request.request_id in num_scheduled_tokens or (
+                     running_req_ids_at_step_start is not None
+                     and request.request_id not in running_req_ids_at_step_start
+@@ -1624,6 +1666,11 @@ class Scheduler(SchedulerInterface):
+                     + request.num_output_placeholders
+                     - request.num_computed_tokens
+                 )
++                if loop_prefill:
++                    num_new_tokens = min(
++                        num_new_tokens,
++                        request.num_prompt_tokens - request.num_computed_tokens,
++                    )
+                 threshold = self._context_aware_chunk_threshold(
+                     request.num_computed_tokens, num_runnable_decodes
+                 )
+@@ -1885,7 +1932,9 @@ class Scheduler(SchedulerInterface):
+                             self.ec_connector.update_state_after_alloc(request, i)
+ 
+         adaptive_prefill_turn = (
+-            selected_compute_class == "prefill" and compute_contention
++            loop_prefill is None
++            and selected_compute_class == "prefill"
++            and compute_contention
+         )
+         initial_service_class: ComputeServiceClass | None = (
+             "prefill" if adaptive_prefill_turn else None
+@@ -1898,6 +1947,10 @@ class Scheduler(SchedulerInterface):
+         boundary_logits_taken = False
+         if not reserve_boundary_logits_step:
+             schedule_running_requests(initial_service_class)
++            if loop_prefill is False and has_loop_prefill and not num_scheduled_tokens:
++                # Decode may be waiting for async output; try prompt work now.
++                loop_prefill = True
++                schedule_running_requests()
+ 
+         # Record the LoRAs in scheduled_running_reqs
+         scheduled_loras: set[int] = set()
+@@ -1910,7 +1963,11 @@ class Scheduler(SchedulerInterface):
+             assert len(scheduled_loras) <= self.lora_config.max_loras
+ 
+         # Next, schedule the WAITING requests.
+-        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
++        if (
++            loop_prefill is not False
++            and not preempted_reqs
++            and self._pause_state == PauseState.UNPAUSED
++        ):
+             step_skipped_waiting = create_request_queue(self.policy)
+             external_admission = (
+                 self.connector is not None
+@@ -2262,6 +2319,11 @@ class Scheduler(SchedulerInterface):
+                     # `request.num_prompt_tokens` to consider the resumed
+                     # requests, which have output tokens.
+                     num_new_tokens = request.num_tokens - num_computed_tokens
++                    if loop_prefill:
++                        num_new_tokens = min(
++                            num_new_tokens,
++                            request.num_prompt_tokens - num_computed_tokens,
++                        )
+                     if boundary_logits_only:
+                         num_new_tokens = 1
+ 
+@@ -2276,6 +2338,7 @@ class Scheduler(SchedulerInterface):
+                         )
+                         and self.num_sampled_tokens_per_step > 0
+                         and num_new_tokens == 1
++                        and not loop_prefill
+                         and not boundary_logits_only
+                         and not prefill_scheduled
+                         and (scheduled_running_reqs or num_computed_tokens > 0)
+@@ -2635,7 +2698,8 @@ class Scheduler(SchedulerInterface):
+         # selected decode turn produced no work, give an already-running
+         # prefill an immediate chance before returning an empty step.
+         if (
+-            selected_compute_class == "decode"
++            loop_prefill is None
++            and selected_compute_class == "decode"
+             and compute_contention
+             and not num_scheduled_tokens
+             and not legacy_defer_prefills
+@@ -2663,6 +2727,15 @@ class Scheduler(SchedulerInterface):
+                 enforce_lora_limit=True,
+             )
+ 
++        if loop_prefill and not num_scheduled_tokens and token_budget > 0:
++            # A prompt can be blocked on admission or allocation. Let shallow
++            # work make progress instead, including replay after preemption.
++            loop_prefill = False
++            token_budget = unrestricted_token_budget
++            input_budget = unrestricted_input_budget
++            yield_long = False
++            schedule_running_requests()
++
+         if scheduled_prefill_req_ids:
+             self.prefill_interleave_controller.record_scheduled(
+                 scheduled_prefill_req_ids, self.current_step
+@@ -2670,6 +2743,8 @@ class Scheduler(SchedulerInterface):
+ 
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
++        if loop_prefill is not None and total_num_scheduled_tokens:
++            self._last_loop_prefill = loop_prefill
+         assert total_num_scheduled_tokens <= step_token_cap
+         assert token_budget >= 0
+         assert input_budget >= 0
+@@ -2788,16 +2863,25 @@ class Scheduler(SchedulerInterface):
+             and compute_contention
+             and total_num_scheduled_tokens > 0
+         ):
+-            has_scheduled_prefill = any(
+-                req_id in num_scheduled_tokens for req_id in scheduled_prefill_req_ids
++            has_scheduled_prefill = (
++                loop_prefill
++                if loop_prefill is not None
++                else any(
++                    req_id in num_scheduled_tokens
++                    for req_id in scheduled_prefill_req_ids
++                )
+             )
+             if has_scheduled_prefill:
+                 compute_service_class = "prefill"
+                 if self.compute_share_controller.auto_enabled:
+-                    compute_service_tokens = sum(
+-                        num_tokens
+-                        for req_id, num_tokens in num_scheduled_tokens.items()
+-                        if req_id in scheduled_prefill_req_ids
++                    compute_service_tokens = (
++                        total_num_scheduled_tokens
++                        if loop_prefill
++                        else sum(
++                            num_tokens
++                            for req_id, num_tokens in num_scheduled_tokens.items()
++                            if req_id in scheduled_prefill_req_ids
++                        )
+                     )
+             else:
+                 compute_service_class = "decode"
+@@ -2833,6 +2917,7 @@ class Scheduler(SchedulerInterface):
+             scheduled_cached_reqs=cached_reqs_data,
+             num_scheduled_tokens=num_scheduled_tokens,
+             total_num_scheduled_tokens=total_num_scheduled_tokens,
++            loop_prefill=bool(loop_prefill and total_num_scheduled_tokens),
+             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+             scheduled_encoder_inputs=scheduled_encoder_inputs,
+             scheduled_encoder_input_stats=scheduled_encoder_input_stats,
+@@ -4500,6 +4585,9 @@ class Scheduler(SchedulerInterface):
+         return self.kv_cache_manager.usage
+ 
+     def add_request(self, request: Request) -> None:
++        if request.resumable and self.loop_asymmetric:
++            raise ValueError(DSV41_LOOP_STREAMING_INPUT_ERROR)
++
+         existing = self.requests.get(request.request_id)
+         if existing is not None:
+             update = StreamingUpdate.from_request(request)
+diff --git a/vllm/v1/core/sched/utils.py b/vllm/v1/core/sched/utils.py
+index 698c939..84a63b1 100644
+--- a/vllm/v1/core/sched/utils.py
++++ b/vllm/v1/core/sched/utils.py
+@@ -1,12 +1,37 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import contextlib
++import os
+ from collections import Counter
+ from collections.abc import Sequence
++from typing import TYPE_CHECKING
+ 
+ from vllm.sampling_params import RepetitionDetectionParams
+ from vllm.v1.request import Request, RequestStatus
+ 
++if TYPE_CHECKING:
++    from vllm.config import ModelConfig
++
++
++DSV41_LOOP_STREAMING_INPUT_ERROR = (
++    "Asymmetric DeepSeek V4.1 loop depth does not support streaming input"
++)
++
++
++def is_dsv41_loop_asymmetric(model_config: "ModelConfig") -> bool:
++    # Do not import the optional package for other models or symmetric runs.
++    if (
++        not os.environ.get("DSV41_LOOP_DECODE_DEPTH", "").strip()
++        or not os.environ.get("DSV41_LOOP_DIR", "").strip()
++        or model_config.architecture != "DeepseekV41ForCausalLM"
++    ):
++        return False
++    from dsv41_loop.plugin import LoopRuntimeConfig
++
++    config = LoopRuntimeConfig.from_env()
++    return config is not None and config.asymmetric
++
++
+ # Output tokens a forced end of reasoning may take to land: the rest of the
+ # step that found the loop and the step already in flight, each up to its
+ # verification width (drafts and copy drafts).
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index 2d4278f..e5636ae 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -44,6 +44,10 @@ from vllm.transformers_utils.config import maybe_register_config_serialize_by_va
+ from vllm.usage.usage_lib import UsageContext
+ from vllm.utils.async_utils import cancel_task_threadsafe
+ from vllm.utils.collection_utils import as_list
++from vllm.v1.core.sched.utils import (
++    DSV41_LOOP_STREAMING_INPUT_ERROR,
++    is_dsv41_loop_asymmetric,
++)
+ from vllm.v1.engine import EngineCoreRequest, PauseMode
+ from vllm.v1.engine.admission_control import SharedAdmissionStats
+ from vllm.v1.engine.core_client import EngineCoreClient
+@@ -623,6 +627,9 @@ class AsyncLLM(EngineClient):
+         data_parallel_rank: int | None = None,
+         session_id: str | None = None,
+     ) -> RequestOutputCollector:
++        if is_dsv41_loop_asymmetric(self.model_config):
++            raise VLLMValidationError(DSV41_LOOP_STREAMING_INPUT_ERROR)
++
+         self._validate_streaming_input_sampling_params(sampling_params)
+ 
+         inputs = dict(
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index b4ae855..2b5edaf 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -56,6 +56,10 @@ from vllm.v1.core.kv_cache_utils import (
+ )
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.core.sched.utils import (
++    DSV41_LOOP_STREAMING_INPUT_ERROR,
++    is_dsv41_loop_asymmetric,
++)
+ from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+ from vllm.v1.engine import (
+     EEP_NOTIFICATION_CALL_ID,
+@@ -1238,6 +1242,11 @@ class EngineCore:
+         This function could be directly used in input processing thread to allow
+         request initialization running in parallel with Model forward
+         """
++        if request.resumable and is_dsv41_loop_asymmetric(
++            self.vllm_config.model_config
++        ):
++            raise ValueError(DSV41_LOOP_STREAMING_INPUT_ERROR)
++
+         # Note on thread safety: no race condition.
+         # `mm_receiver_cache` is reset at the end of LLMEngine init,
+         # and will only be accessed in the input processing thread afterwards.
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 508da3d..de7dbf9 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -271,6 +271,8 @@ def _mtp_target_states(model, hidden_states: torch.Tensor) -> torch.Tensor:
+ 
+ 
+ class GPUModelRunner(LoRAModelRunnerMixin):
++    loop_asymmetric: bool = False
++
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.cudagraph_native_memory_profile: tuple[int, int, int] | None = None
+         self.vllm_config = vllm_config
+@@ -591,6 +593,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.model_state = init_model_state(
+                 self.vllm_config, self.model, self.encoder_cache, self.device
+             )
++        self.loop_asymmetric = getattr(self.model_state, "loop_asymmetric", False)
+ 
+         # A decoding request's rows at most (its verification), and the rows of
+         # a request at the drafter's block, every request's width without copy
+@@ -1692,6 +1695,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         dummy_scheduler_output = SchedulerOutput.make_empty()
+         dummy_scheduler_output.total_num_scheduled_tokens = num_tokens
+         dummy_scheduler_output.num_scheduled_tokens = num_scheduled_tokens
++        dummy_scheduler_output.loop_prefill = is_profile or single_request_prefill
+ 
+         # Disable any use of KVConnector for dummy runs.
+         self.kv_connector.set_disabled(True)
+@@ -4260,6 +4264,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 num_reqs, num_toks, scheduler_output.num_scheduled_tokens
+             )
+         )
++        loop_prefill = self.loop_asymmetric and scheduler_output.loop_prefill
+ 
+         batch_desc, dp_sync = dispatch_cg_and_sync_dp(
+             self.cudagraph_manager,
+@@ -4269,7 +4274,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.dp_size,
+             self.dp_rank,
+             max_query_len=max_query_len,
+-            need_eager=is_profile or skip_compiled or exceeds_cudagraph_query_len,
++            need_eager=(
++                is_profile
++                or skip_compiled
++                or exceeds_cudagraph_query_len
++                or loop_prefill
++            ),
+             num_active_loras=num_active_loras,
+             parallel_config=self.parallel_config,
+             allow_ubatching=(
+@@ -4550,6 +4560,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             # values above.
+             **self.model_state.prepare_inputs(input_batch, self.req_states),
+         }
++        if self.loop_asymmetric:
++            model_inputs["loop_prefill"] = loop_prefill
+         normalize_model_token_inputs(self.model, model_inputs)
+         if not self.is_first_pp_rank:
+             # Update for non-first PP ranks.
+diff --git a/vllm/v1/worker/gpu/warmup.py b/vllm/v1/worker/gpu/warmup.py
+index d2febed..e8e816f 100644
+--- a/vllm/v1/worker/gpu/warmup.py
++++ b/vllm/v1/worker/gpu/warmup.py
+@@ -117,7 +117,12 @@ def run_mixed_prefill_decode_warmup(
+     req_id_prefix: str = "_v2_mixed_warmup",
+ ) -> bool:
+     """Run a V2 mixed prefill+decode step through normal scheduler inputs."""
+-    if model_runner.is_pooling_model or model_runner.max_num_reqs < 2 or num_tokens < 3:
++    if (
++        model_runner.is_pooling_model
++        or model_runner.max_num_reqs < 2
++        or num_tokens < 3
++        or model_runner.loop_asymmetric
++    ):
+         return False
+ 
+     decode_req_id = f"{req_id_prefix}_decode_"
+@@ -443,6 +448,7 @@ def _warmup_kernels(
+     ]
+ 
+     prefill_output = SchedulerOutput.make_empty()
++    prefill_output.loop_prefill = True
+     prefill_output.scheduled_new_reqs = new_reqs
+     prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
+     prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+@@ -558,6 +564,7 @@ def _warmup_kernels(
+             greedy_prompt = [0]
+             greedy_block_counts = [block_count(1, s) for s in kv_cache_specs]
+             greedy_output = SchedulerOutput.make_empty()
++            greedy_output.loop_prefill = True
+             greedy_output.finished_req_ids = set(req_ids)
+             req_ids = ["_warmup_greedy_"]
+             next_block_id = 1
+diff --git a/vllm_loop/dsv41_loop/native.py b/vllm_loop/dsv41_loop/native.py
+index 4179ac2..1142088 100644
+--- a/vllm_loop/dsv41_loop/native.py
++++ b/vllm_loop/dsv41_loop/native.py
+@@ -117,6 +117,19 @@ class NativeLoop:
+             raise ValueError("dsv41_loop requires full-row prefill without CED")
+         if config.parallel_config.pipeline_parallel_size != 1:
+             raise ValueError("dsv41_loop requires a single pipeline stage")
++        if cfg.asymmetric:
++            from vllm import envs
++
++            if (
++                not envs.VLLM_USE_V2_MODEL_RUNNER
++                or config.parallel_config.data_parallel_size != 1
++            ):
++                raise ValueError("asymmetric dsv41_loop requires the V2 runner and no data parallelism")
++            if config.cache_config.enable_prefix_caching or config.kv_transfer_config is not None:
++                raise ValueError(
++                    "asymmetric dsv41_loop needs private prompt KV; "
++                    "disable prefix caching and KV transfer"
++                )
+         spec = config.speculative_config
+         if spec is not None and not spec.use_dspark():
+             raise ValueError("dsv41_loop only supports DSpark speculative decoding")
+@@ -174,17 +187,26 @@ class NativeLoop:
+         # Release the CPU checkpoint once all rank-local weights are on device.
+         self.bundle = None
+         logger.info(
+-            "dsv41_loop: bound TileLang weights on tp_rank=%d/%d depth=%d zero=%s core=[%d,%d)",
+-            rank, world, cfg.depth, cfg.zero, self.core_start, self.core_end,
++            "dsv41_loop: bound weights on tp_rank=%d/%d backend=TileLang "
++            "prefill=%d decode=%d zero=%s core=[%d,%d)",
++            rank, world, cfg.depth, cfg.decode_depth or cfg.depth, cfg.zero,
++            self.core_start, self.core_end,
+         )
+ 
+-    def step(self, model, rows):
+-        return LoopStep(self, model, rows)
++    def step(self, model, rows, *, is_prefill=None):
++        depth = self.cfg.depth
++        if self.cfg.asymmetric:
++            if is_prefill is None:
++                raise RuntimeError("asymmetric dsv41_loop requires a scheduled prefill/decode phase")
++            if not is_prefill:
++                depth = self.cfg.decode_depth
++        return LoopStep(self, model, rows, depth=depth)
+ 
+ 
+ class LoopStep:
+-    def __init__(self, loop, model, rows):
++    def __init__(self, loop, model, rows, *, depth=None):
+         self.loop, self.model, self.rows = loop, model, rows
++        self.depth = loop.cfg.depth if depth is None else depth
+         self.pass_idx = 0
+         self.anchor = self.anchor_pre = self.first = self.previous = self.topk = None
+ 
+@@ -192,7 +214,7 @@ class LoopStep:
+         model, loop = self.model, self.loop
+         for idx in range(model.start_layer, loop.core_start):
+             yield idx, model.layers[idx]
+-        for p in range(loop.cfg.depth):
++        for p in range(self.depth):
+             self.pass_idx = p
+             for idx in range(loop.core_start, loop.core_end):
+                 yield idx, model.layers[idx]
+@@ -201,7 +223,8 @@ class LoopStep:
+ 
+     def enter(self, idx, layer, carry, wait_sinkhorn):
+         loop, model, p = self.loop, self.model, self.pass_idx
+-        if idx == loop.core_start or idx == loop.core_end:
++        materialize = self.depth > 1 or loop.cfg.depth == 1
++        if materialize and idx in (loop.core_start, loop.core_end):
+             residual, res_mix, post_mix, pre_mix, out = carry
+             if residual.is_cuda:
+                 wait_sinkhorn(residual.device)
+@@ -214,7 +237,7 @@ class LoopStep:
+                 self.anchor = self.anchor_pre = self.first = self.previous = self.topk = None
+             elif p == 0:
+                 self.anchor, self.anchor_pre = state, pre_mix
+-                if loop.cfg.depth > 1:
++                if self.depth > 1:
+                     state = state.clone()
+                     attn = layer.attn
+                     if attn.compress_ratio and not attn.is_index_source:
+@@ -229,7 +252,7 @@ class LoopStep:
+                         self.previous = state
+                 entry = loop.entries[min(p, loop.trained_passes - 1)]
+                 if entry.is_zero:
+-                    state = self.anchor.clone() if p + 1 < loop.cfg.depth else self.anchor
++                    state = self.anchor.clone() if p + 1 < self.depth else self.anchor
+                 else:
+                     state = entry_apply(
+                         self.anchor, state, entry.gs, entry.gm, entry.a, entry.b,
+@@ -237,9 +260,13 @@ class LoopStep:
+                     )
+                 pre_mix = self.anchor_pre
+             carry = [None, None, None, pre_mix, state]
+-        if idx >= loop.core_start and (p or loop.control):
++        in_core = loop.core_start <= idx < loop.core_end
++        # In the 2/1 control, both phases use the adapted coda. Only the
++        # repeated core pass and its prompted SWA banks are skipped at decode.
++        coda_adapted = idx >= loop.core_end and loop.cfg.depth > 1
++        if coda_adapted or (idx >= loop.core_start and (p or loop.control)):
+             lora = loop.loras.get(idx)
+-            layer.attn._loop_pass = p if idx < loop.core_end else 0
++            layer.attn._loop_pass = p if in_core else 0
+             layer.attn._loop_lora = lora
+             if lora is not None and lora.has_shared_expert_lora():
+                 layer.ffn.shared_experts._loop_lora = lora
+diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
+index 26af682..08d1637 100644
+--- a/vllm_loop/dsv41_loop/plugin.py
++++ b/vllm_loop/dsv41_loop/plugin.py
+@@ -9,7 +9,8 @@ The separate reference backend requires eager and ``--no-swa-bounded-replay``.
+ Environment variables:
+     DSV41_LOOP_DIR          Path to trainer ckpt (`ckpt/step-N` or `.../loop`)
+                             or sushi export dir (`export-N`). Empty = disabled.
+-    DSV41_LOOP_DEPTH        Total core passes T >= 1 (1 = no recurrence).
++    DSV41_LOOP_DEPTH        Core passes during prefill (and decode by default).
++    DSV41_LOOP_DECODE_DEPTH TileLang decode passes. Unset = same as prefill.
+     DSV41_LOOP_ZERO         "1" to zero all entry gates and disable LoRA
+                             (for T=2(zero) vs T=1 parity checks).
+     DSV41_LOOP_CD_OMEGA     LoopCD-Hidden strength omega (default 0.0; 0.3 = on).
+@@ -55,6 +56,11 @@ class LoopRuntimeConfig:
+     cd_omega: float
+     cd_ref: str
+     anchor_only: bool
++    decode_depth: int | None = None
++
++    @property
++    def asymmetric(self) -> bool:
++        return self.decode_depth is not None and self.decode_depth != self.depth
+ 
+     @classmethod
+     def from_env(cls) -> LoopRuntimeConfig | None:
+@@ -64,6 +70,10 @@ class LoopRuntimeConfig:
+         depth = int(os.environ.get("DSV41_LOOP_DEPTH", "1"))
+         if depth < 1:
+             raise ValueError(f"DSV41_LOOP_DEPTH must be >= 1, got {depth}")
++        raw_decode = os.environ.get("DSV41_LOOP_DECODE_DEPTH", "").strip()
++        decode_depth = int(raw_decode) if raw_decode else None
++        if decode_depth is not None and not 1 <= decode_depth <= depth:
++            raise ValueError("DSV41_LOOP_DECODE_DEPTH must be between 1 and DSV41_LOOP_DEPTH")
+         zero = os.environ.get("DSV41_LOOP_ZERO", "0").strip().lower() in ("1", "true", "yes")
+         cd_omega = float(os.environ.get("DSV41_LOOP_CD_OMEGA", "0.0"))
+         cd_ref = os.environ.get("DSV41_LOOP_CD_REF", "prev").strip().lower()
+@@ -81,6 +91,7 @@ class LoopRuntimeConfig:
+             cd_omega=cd_omega,
+             cd_ref=cd_ref,
+             anchor_only=anchor_only,
++            decode_depth=decode_depth,
+         )
+ 
+ 
+@@ -642,6 +653,8 @@ def register() -> None:
+     if current_platform.is_device_capability_family(120):
+         # SM12x selects deepseek_v4_1, whose TileLang model owns recurrence.
+         return
++    if cfg.asymmetric:
++        raise ValueError("asymmetric dsv41_loop is only supported by the SM12x TileLang model")
+     bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
+     logger.info(
+         "dsv41_loop enabled: dir=%s depth=%d zero=%s cd_omega=%.3f cd_ref=%s "
+diff --git a/vllm_loop/tests/test_native_loop.py b/vllm_loop/tests/test_native_loop.py
+index 9935aab..a58d213 100644
+--- a/vllm_loop/tests/test_native_loop.py
++++ b/vllm_loop/tests/test_native_loop.py
+@@ -78,6 +78,46 @@ class NativeLoopTest(unittest.TestCase):
+         self.assertEqual(layers[1].attn._loop_pass, 0)
+         self.assertIsNone(layers[2].attn._loop_lora)
+ 
++    def test_asymmetric_decode_keeps_adapted_coda_without_visiting_pass_one(self):
++        cfg = LoopRuntimeConfig("adapter", 2, False, 0.0, "prev", False, decode_depth=1)
++        loop = NativeLoop(cfg, SimpleNamespace(core_start=1, core_end=2))
++        loop.control, loop.trained_passes = False, 2
++        loop.entries = {1: SimpleNamespace(is_zero=True)}
++        core, coda = LayerLoRA(), LayerLoRA()
++        loop.loras = {1: core, 2: coda}
++        layers = [
++            SimpleNamespace(
++                attn=SimpleNamespace(
++                    _loop_pass=0, _loop_lora=None, compress_ratio=1,
++                    is_index_source=True,
++                ),
++                mhc=SimpleNamespace(post=lambda x, res, _post, _mix: x + res),
++            )
++            for _ in range(3)
++        ]
++        model = SimpleNamespace(start_layer=0, end_layer=3, layers=layers)
++        for prefill, expected in (
++            (True, [(0, 0), (1, 0), (1, 1), (2, 0)]),
++            (False, [(0, 0), (1, 0), (2, 0)]),
++        ):
++            with self.subTest(prefill=prefill):
++                step = loop.step(model, 1, is_prefill=prefill)
++                hidden = torch.ones(1, 1, 2)
++                carry = [None, None, None, None, hidden]
++                visits = []
++                for idx, layer in step.layers():
++                    carry = step.enter(idx, layer, carry, lambda _: None)
++                    p = layer.attn._loop_pass
++                    visits.append((idx, p))
++                    expected_lora = coda if idx == 2 else core if idx == 1 and p else None
++                    self.assertIs(layer.attn._loop_lora, expected_lora)
++                    hidden = carry[-1]
++                    carry = [hidden, None, None, None, hidden]
++                    step.leave(layer)
++                self.assertEqual(visits, expected)
++        with self.assertRaisesRegex(RuntimeError, "scheduled prefill/decode phase"):
++            loop.step(model, 1)
++
+     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA graph capture")
+     def test_decode_graph_replays_with_live_slots_and_distinct_pass_pages(self):
+         device = torch.device("cuda")
+diff --git a/tests/v1/core/test_asymmetric_loop_scheduler.py b/tests/v1/core/test_asymmetric_loop_scheduler.py
+new file mode 100644
+index 0000000..d8ca51b
+--- /dev/null
++++ b/tests/v1/core/test_asymmetric_loop_scheduler.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import pytest
++
++from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.core.sched.scheduler import Scheduler
++from vllm.v1.outputs import ModelRunnerOutput
++
++from .utils import create_requests, create_scheduler
++
++pytestmark = pytest.mark.cpu_test
++
++
++def _complete_step(
++    scheduler: Scheduler, step: SchedulerOutput, sampled_tokens: list[int]
++) -> None:
++    (req_id,) = step.num_scheduled_tokens
++    scheduler.update_from_output(
++        step,
++        ModelRunnerOutput(
++            req_ids=[req_id],
++            req_id_to_index={req_id: 0},
++            sampled_token_ids=[sampled_tokens],
++            logprobs=None,
++            prompt_logprobs_dict={},
++            pooler_output=[],
++        ),
++    )
++
++
++def test_waiting_prompt_interleaves_with_async_speculative_decode():
++    scheduler = create_scheduler(
++        use_v2_model_runner=True,
++        async_scheduling=True,
++        max_num_seqs=2,
++        num_speculative_tokens=3,
++        speculative_method="ngram_gpu",
++        max_num_batched_tokens=8,
++        max_model_len=128,
++    )
++    scheduler.loop_asymmetric = True
++    (running,) = create_requests(num_requests=1, num_tokens=4, req_ids=["running"])
++    (waiting,) = create_requests(num_requests=1, num_tokens=12, req_ids=["waiting"])
++    scheduler.add_request(running)
++    initial = scheduler.schedule()
++    assert initial.loop_prefill and initial.num_scheduled_tokens == {"running": 4}
++
++    scheduler.add_request(waiting)
++    decode = scheduler.schedule()
++    assert not decode.loop_prefill and decode.num_scheduled_tokens == {"running": 4}
++    assert decode.scheduled_spec_decode_tokens == {"running": [-1, -1, -1]}
++    _complete_step(scheduler, initial, [101])
++
++    first_chunk = scheduler.schedule()
++    assert first_chunk.loop_prefill
++    assert first_chunk.num_scheduled_tokens == {"waiting": 8}
++    _complete_step(scheduler, decode, [102])
++
++    decode = scheduler.schedule()
++    assert not decode.loop_prefill and decode.num_scheduled_tokens == {"running": 4}
++    _complete_step(scheduler, first_chunk, [])
++
++    last_chunk = scheduler.schedule()
++    assert last_chunk.loop_prefill and last_chunk.num_scheduled_tokens == {"waiting": 4}
++    assert not last_chunk.scheduled_spec_decode_tokens
++    _complete_step(scheduler, decode, [103])
++    _complete_step(scheduler, last_chunk, [104])
++    assert list(running.output_token_ids) == [101, 102, 103]
++    assert list(waiting.output_token_ids) == [104]
++
++
++@pytest.mark.parametrize("max_chunk", [4, 16])
++def test_preempted_completion_replays_at_decode_depth(max_chunk):
++    scheduler = create_scheduler(use_v2_model_runner=True)
++    scheduler.loop_asymmetric = True
++    (request,) = create_requests(num_requests=1, num_tokens=6)
++    scheduler.add_request(request)
++    for token in [101, 102, 103]:
++        _complete_step(scheduler, scheduler.schedule(), [token])
++
++    scheduler.running.remove(request)
++    scheduler._preempt_request(request, 0.0)
++    scheduler.max_num_scheduled_tokens = max_chunk
++
++    # Stop at the original prompt boundary, both when the request is first
++    # readmitted and when an already-running chunk reaches the boundary.
++    remaining = 6
++    while remaining:
++        step = scheduler.schedule()
++        expected = min(remaining, max_chunk)
++        assert step.loop_prefill
++        assert step.num_scheduled_tokens == {request.request_id: expected}
++        _complete_step(scheduler, step, [])
++        remaining -= expected
++
++    replay = scheduler.schedule()
++    assert not replay.loop_prefill
++    assert replay.num_scheduled_tokens == {request.request_id: 3}
++    _complete_step(scheduler, replay, [104])
++    assert list(request.output_token_ids) == [101, 102, 103, 104]
++
++
++def test_allocation_blocked_prompt_does_not_idle_decode():
++    scheduler = create_scheduler(
++        use_v2_model_runner=True,
++        num_blocks=5,
++        block_size=16,
++    )
++    scheduler.loop_asymmetric = True
++    (running,) = create_requests(num_requests=1, num_tokens=16, req_ids=["running"])
++    (waiting,) = create_requests(num_requests=1, num_tokens=64, req_ids=["waiting"])
++    scheduler.add_request(running)
++    _complete_step(scheduler, scheduler.schedule(), [101])
++    _complete_step(scheduler, scheduler.schedule(), [102])
++    scheduler.add_request(waiting)
++
++    step = scheduler.schedule()
++    assert not step.loop_prefill and step.num_scheduled_tokens == {"running": 1}
++    _complete_step(scheduler, step, [103])
++    assert list(running.output_token_ids) == [101, 102, 103]
++
++
++def test_streaming_input_cannot_enter_asymmetric_schedule():
++    scheduler = create_scheduler(use_v2_model_runner=True)
++    scheduler.loop_asymmetric = True
++    (request,) = create_requests(num_requests=1)
++    request.resumable = True
++    with pytest.raises(ValueError, match="does not support streaming input"):
++        scheduler.add_request(request)
++    assert not scheduler.has_unfinished_requests()
