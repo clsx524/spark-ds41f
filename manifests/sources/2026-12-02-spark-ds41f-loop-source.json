@@ -164,11 +164,12 @@
       "tilelang-recurrent-depth",
       "tilelang-recurrent-decode-graphs-dspark",
       "tilelang-visit-aware-l2-prefetch",
-      "tilelang-asymmetric-loop"
+      "tilelang-asymmetric-loop",
+      "tilelang-asymmetric-loop-prompt-only-prefix-cache"
     ],
-    "patch_head": "8e85024dacd43ff5dfe4e7f39af5f123bb0d5ce9",
-    "expected_tree": "1f96ad184a066ae3d71e2411a900d84fc743d9eb",
-    "patchset_sha256": "f49c1ab7e3e01f7a1ac7a57695b9e622ae525e3eba2edf2097daa76707a5e3a8",
+    "patch_head": "36706c5df39c4d791e2e89c180be93e786d08b3b",
+    "expected_tree": "45020944b23df51afea77b72822c4b1e21b4646b",
+    "patchset_sha256": "2c047e06ac0f8b7c249d17e57e396d996773fe9f23451d2cc24ae635c357ea6d",
     "patch_count": 747
   },
   "nccl": {
