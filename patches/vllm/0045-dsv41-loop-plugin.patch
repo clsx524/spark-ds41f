@@ -3,28 +3,13 @@ From: dsv41-loop <dsv41-loop@localhost>
 Date: Wed, 2 Dec 2026 00:20:06 -0800
 Subject: [PATCH] vllm: add dsv41-loop recurrent-depth plugin
 
----
- vllm_loop/DESIGN.md                        |  73 +++
- vllm_loop/README.md                        |  50 ++
- vllm_loop/dsv41_loop/__init__.py           |  25 +
- vllm_loop/dsv41_loop/math_ops.py           | 587 ++++++++++++++++++
- vllm_loop/dsv41_loop/plugin.py             | 957 +++++++++++++++++++++++++++++
- vllm_loop/pyproject.toml                   |  15 +
- vllm_loop/scripts/run_vllm_fullres_eval.sh | 313 ++++++++++
- vllm_loop/tests/test_dsv41_loop_parity.py  | 662 ++++++++++++++++++++
- 8 files changed, 2682 insertions(+)
- create mode 100644 vllm_loop/DESIGN.md
- create mode 100644 vllm_loop/README.md
- create mode 100644 vllm_loop/dsv41_loop/__init__.py
- create mode 100644 vllm_loop/dsv41_loop/math_ops.py
- create mode 100644 vllm_loop/dsv41_loop/plugin.py
- create mode 100644 vllm_loop/pyproject.toml
- create mode 100755 vllm_loop/scripts/run_vllm_fullres_eval.sh
- create mode 100644 vllm_loop/tests/test_dsv41_loop_parity.py
+Bound recurrent-entry FP32 scratch by tiling token rows, including during
+full-width prefill. Scale LoRA deltas in place to avoid another projection-
+sized FP32 temporary.
 
 diff --git a/vllm_loop/DESIGN.md b/vllm_loop/DESIGN.md
 new file mode 100644
-index 0000000..9c36fae
+index 00000000..9c36faea
 --- /dev/null
 +++ b/vllm_loop/DESIGN.md
 @@ -0,0 +1,73 @@
@@ -103,7 +88,7 @@ index 0000000..9c36fae
 +3. **Single-Batch Straggler Optimization (`lcb_all33.txt`):** Running `smoke4` (`4`), `lcb_v6_20` (`20`), and `R13` (`13`) as three sequential batches pays the `30,000`-token hard-problem straggler floor `3×` per arm. [`scripts/run_vllm_fullres_eval.sh`](scripts/run_vllm_fullres_eval.sh) runs all **`33` unique deduplicated IDs** ([`../bench/lcb_all33.txt`](../bench/lcb_all33.txt), ordered with `smoke4` first) in a single `--concurrency 12` batch and slices exact per-subset Pass@1, token, wall-time, and `tok/s` metrics afterward.
 diff --git a/vllm_loop/README.md b/vllm_loop/README.md
 new file mode 100644
-index 0000000..5189068
+index 00000000..5189068a
 --- /dev/null
 +++ b/vllm_loop/README.md
 @@ -0,0 +1,50 @@
@@ -159,7 +144,7 @@ index 0000000..5189068
 +3. **Multi-Node Ray Env Propagation:** Always set `VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,PYTORCH_,TORCH_,FLASHINFER_"` so every remote Ray worker receives `DSV41_LOOP_*` and binds the adapter (verify `dsv41_loop: bound weights on tp_rank=` appears `TP` times in server logs).
 diff --git a/vllm_loop/dsv41_loop/__init__.py b/vllm_loop/dsv41_loop/__init__.py
 new file mode 100644
-index 0000000..21e8902
+index 00000000..21e89022
 --- /dev/null
 +++ b/vllm_loop/dsv41_loop/__init__.py
 @@ -0,0 +1,25 @@
@@ -190,10 +175,10 @@ index 0000000..21e8902
 +]
 diff --git a/vllm_loop/dsv41_loop/math_ops.py b/vllm_loop/dsv41_loop/math_ops.py
 new file mode 100644
-index 0000000..73f375d
+index 00000000..29a523ed
 --- /dev/null
 +++ b/vllm_loop/dsv41_loop/math_ops.py
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,604 @@
 +"""Bit-exact PyTorch math and weight loading for DeepSeek-V4.1 stem loop adapters.
 +
 +Matches `exl3_mlx/loop.py` (`entry_apply`, `loop_cd`, `anchor_only_loop`, `LoopSpec`)
@@ -211,6 +196,7 @@ index 0000000..73f375d
 +from safetensors.torch import load_file as load_safetensors
 +
 +ENTRY_EPS: float = 1e-6
++_ENTRY_TILE_ROWS = 512
 +
 +
 +def _rms(x: torch.Tensor) -> torch.Tensor:
@@ -250,17 +236,35 @@ index 0000000..73f375d
 +    if zero_short_circuit and torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0:
 +        return anchor
 +
++    gate = torch.tanh(gs)
++    if anchor.shape[0] <= _ENTRY_TILE_ROWS:
++        return _entry_fp32(anchor, s, gate, gm, a, b).to(anchor.dtype)
++
++    # WorkspaceEntry is independent per token. A full prefill chunk would
++    # keep several [T, hc, D] FP32 intermediates live at once.
++    out = torch.empty_like(anchor)
++    for start in range(0, anchor.shape[0], _ENTRY_TILE_ROWS):
++        rows = slice(start, start + _ENTRY_TILE_ROWS)
++        out[rows].copy_(_entry_fp32(anchor[rows], s[rows], gate, gm, a, b))
++    return out
++
++
++def _entry_fp32(
++    anchor: torch.Tensor,
++    s: torch.Tensor,
++    gate: torch.Tensor,
++    gm: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++) -> torch.Tensor:
 +    af = anchor.to(torch.float32)
 +    sf = s.to(torch.float32)
 +    rms_af = _rms(af)
-+    rms_sf = _rms(sf)
-+    ns = sf / rms_sf
++    ns = sf / _rms(sf)
 +    na = af / rms_af
 +    s_hat = ns * (rms_af / _rms(ns))
-+    pair = torch.cat((ns, na), dim=-1)
-+    delta = torch.matmul(torch.matmul(pair, a), b)
-+    out = af + torch.tanh(gs) * (s_hat - af) + gm * delta
-+    return out.to(anchor.dtype)
++    delta = (torch.cat((ns, na), dim=-1) @ a) @ b
++    return af + gate * (s_hat - af) + gm * delta
 +
 +
 +def loop_cd(
@@ -296,7 +300,7 @@ index 0000000..73f375d
 +    `a`: `[in_dim, r]` fp32, `b`: `[r, out_dim]` fp32.
 +    """
 +    z = torch.matmul(torch.matmul(x.to(torch.float32), a), b)
-+    return (z * float(scale)).to(out_dtype)
++    return z.mul_(float(scale)).to(out_dtype)
 +
 +
 +def grouped_wo_a_lora_delta(
@@ -315,11 +319,9 @@ index 0000000..73f375d
 +    Returns:
 +        `[T, G_local, group_out]` in `out_dtype`.
 +    """
-+    xf = x_groups.to(torch.float32)
-+    xt = xf.transpose(0, 1)                 # [G_local, T, group_in]
-+    mid = torch.bmm(xt, a_groups)           # [G_local, T, r]
-+    out = torch.bmm(mid, b_groups)          # [G_local, T, group_out]
-+    return (out.transpose(0, 1) * float(scale)).to(out_dtype)
++    mid = torch.bmm(x_groups.to(torch.float32).transpose(0, 1), a_groups)
++    out = torch.bmm(mid, b_groups)
++    return out.mul_(float(scale)).transpose(0, 1).to(out_dtype)
 +
 +
 +def pad_and_slice_column(
@@ -783,7 +785,7 @@ index 0000000..73f375d
 +    )
 diff --git a/vllm_loop/dsv41_loop/plugin.py b/vllm_loop/dsv41_loop/plugin.py
 new file mode 100644
-index 0000000..eb39506
+index 00000000..eb39506e
 --- /dev/null
 +++ b/vllm_loop/dsv41_loop/plugin.py
 @@ -0,0 +1,957 @@
@@ -1746,7 +1748,7 @@ index 0000000..eb39506
 +    dsv41_mod.DeepseekV4Model.forward = patched_model_forward
 diff --git a/vllm_loop/pyproject.toml b/vllm_loop/pyproject.toml
 new file mode 100644
-index 0000000..851cd58
+index 00000000..851cd583
 --- /dev/null
 +++ b/vllm_loop/pyproject.toml
 @@ -0,0 +1,15 @@
@@ -1767,7 +1769,7 @@ index 0000000..851cd58
 +include = ["dsv41_loop*"]
 diff --git a/vllm_loop/scripts/run_vllm_fullres_eval.sh b/vllm_loop/scripts/run_vllm_fullres_eval.sh
 new file mode 100755
-index 0000000..74d85b1
+index 00000000..74d85b16
 --- /dev/null
 +++ b/vllm_loop/scripts/run_vllm_fullres_eval.sh
 @@ -0,0 +1,313 @@
@@ -2086,10 +2088,10 @@ index 0000000..74d85b1
 +stop_server
 diff --git a/vllm_loop/tests/test_dsv41_loop_parity.py b/vllm_loop/tests/test_dsv41_loop_parity.py
 new file mode 100644
-index 0000000..cde1619
+index 00000000..3f9e46fa
 --- /dev/null
 +++ b/vllm_loop/tests/test_dsv41_loop_parity.py
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,711 @@
 +"""Parity & correctness unit tests for `dsv41_loop` (PyTorch vs MLX reference + mock vLLM)."""
 +
 +from __future__ import annotations
@@ -2208,6 +2210,55 @@ index 0000000..cde1619
 +
 +    out = entry_apply(anchor, s, gs, gm, a, b)
 +    assert torch.equal(out, anchor), "zero gates must return anchor bitwise"
++
++
++@pytest.mark.parametrize("device", ["cpu", "cuda"])
++@torch.inference_mode()
++def test_entry_prefill_preserves_fp32_math_with_bounded_scratch(device):
++    if device == "cuda" and not torch.cuda.is_available():
++        pytest.skip("peak scratch measurement requires CUDA")
++
++    rng = torch.Generator(device=device).manual_seed(42)
++    rows, hc, dim, rank = 2051, 4, 256, 16
++
++    def rand(*shape):
++        return torch.randn(shape, device=device, generator=rng)
++
++    anchor = rand(rows, hc, dim).bfloat16()
++    state = rand(rows, hc, dim).bfloat16()
++    gs, gm = 0.05 * rand(hc, dim), 0.05 * rand(hc, dim)
++    a, b = 0.02 * rand(2 * dim, rank), 0.02 * rand(rank, dim)
++
++    def reference(anchor, state, gs, gm, a, b):
++        def rms(x):
++            return (x.square().mean(dim=-1, keepdim=True) + 1e-6).sqrt()
++
++        af, sf = anchor.float(), state.float()
++        rms_af = rms(af)
++        ns, na = sf / rms(sf), af / rms_af
++        s_hat = ns * (rms_af / rms(ns))
++        pair = torch.cat((ns, na), dim=-1)
++        delta = (pair @ a) @ b
++        return (af + gs.tanh() * (s_hat - af) + gm * delta).to(anchor.dtype)
++
++    if device == "cuda":
++        entry_apply(anchor[:16], state[:16], gs, gm, a, b)
++
++    def measure(fn):
++        if device == "cpu":
++            return fn(anchor, state, gs, gm, a, b), 0
++        torch.cuda.synchronize()
++        torch.cuda.reset_peak_memory_stats()
++        before = torch.cuda.memory_allocated()
++        result = fn(anchor, state, gs, gm, a, b)
++        return result, torch.cuda.max_memory_allocated() - before
++
++    expected, unbounded_peak = measure(reference)
++    result, peak = measure(entry_apply)
++    torch.testing.assert_close(result, expected, rtol=0.01, atol=2e-5)
++    if device == "cuda":
++        print(f"Entry peak: {unbounded_peak / 2**20:.1f} -> {peak / 2**20:.1f} MiB")
++        assert peak < unbounded_peak // 2
 +
 +
 +def test_tp4_fp8_block_padded_shared_experts_sharding_exact():
